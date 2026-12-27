@@ -1,0 +1,212 @@
+import SwiftUI
+import Carbon.HIToolbox
+
+final class Peer:ObservableObject {
+    weak var c:Controller!
+    var reveal:(()->Void)?
+    let dir=support.appendingPathComponent("Link")
+    var child:Process?, input:FileHandle?
+    @Published var info="局域网联动  ·  未配对"
+    @Published var code=""
+    @Published var session=""
+    @Published var tx=""
+    @Published var confirm=false
+    var target=false, released=false, recovering=false
+    var active:Bool {!tx.isEmpty}
+    var deadline=Date()
+    var key:EventHotKeyRef?
+    func attach(_ owner:Controller){
+        c=owner
+        if fm.fileExists(atPath:dir.appendingPathComponent("peer").path){start(false)}
+        var event=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(),{_,_,ptr in
+            guard let ptr else {return noErr}
+            let p=Unmanaged<Peer>.fromOpaque(ptr).takeUnretainedValue()
+            p.request(p.c.rescue != nil)
+            return noErr
+        },1,&event,Unmanaged.passUnretained(self).toOpaque(),nil)
+        hotkey()
+    }
+    func hotkey(){
+        if let key {UnregisterEventHotKey(key); self.key=nil}
+        guard defaults.bool(forKey:"shortcut") else {return}
+        if RegisterEventHotKey(UInt32(kVK_ANSI_S),UInt32(controlKey|optionKey),
+            EventHotKeyID(signature:0x44504c54,id:1),GetApplicationEventTarget(),0,&key) != noErr {
+            info="快捷键已被占用"
+        }
+    }
+    func start(_ pair:Bool){
+        guard child==nil, let url=Bundle.main.executableURL else {return}
+        let p=Process(),output=Pipe(),pipe=Pipe()
+        p.executableURL=url.deletingLastPathComponent().appendingPathComponent("DeskPilotLink")
+        p.arguments=[dir.path]+(pair ? ["pair"]:[])
+        p.standardOutput=output;p.standardInput=pipe;p.standardError=FileHandle.nullDevice
+        do {try p.run()} catch {info="无法启动联动程序";return}
+        child=p;input=pipe.fileHandleForWriting
+        DispatchQueue.global().async {
+            var pending=Data()
+            while true {
+                let data=output.fileHandleForReading.availableData
+                if data.isEmpty {break}
+                pending.append(data)
+                while let cut=pending.firstIndex(of:10){
+                    let line=String(decoding:pending[..<cut],as:UTF8.self)
+                    pending.removeSubrange(...cut)
+                    DispatchQueue.main.async {if self.child===p {self.receive(line)}}
+                }
+            }
+            DispatchQueue.main.async {if self.child===p {self.stop()}}
+        }
+    }
+    func send(_ s:String){
+        do {try input?.write(contentsOf:Data((s+"\n").utf8))} catch {stop()}
+    }
+    func stop(){
+        let old=child;child=nil
+        try? input?.close(); input=nil
+        if let old,old.isRunning {old.terminate();old.waitUntilExit()}
+        abort()
+        info="局域网联动  ·  未连接";code="";session=""
+    }
+    func forget(){
+        guard !active else {return}
+        let a=NSAlert();a.messageText="解除配对？";a.informativeText="重新配对前，请在另一台电脑上也解除配对。"
+        a.addButton(withTitle:"解除");a.addButton(withTitle:"取消")
+        if a.runModal() == .alertFirstButtonReturn && !active {
+            stop();try? fm.removeItem(at:dir.appendingPathComponent("peer"))
+        }
+    }
+    func request(_ local:Bool){
+        guard !session.isEmpty,!active,!c.busy,unlocked() else {return}
+        send((local ? "take ":"give ")+session)
+    }
+    func abort(){
+        guard active else {return}
+        let shouldRestore=released
+        tx="";confirm=false;released=false;c.reset(25)
+        c.status="未确认画面，已取消切换"
+        if shouldRestore {recovering=true;restoreAfterAbort()}
+    }
+    func restoreAfterAbort(){
+        if c.busy {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.2){self.restoreAfterAbort()}
+        } else {
+            recovering=false
+            if c.rescue != nil && !c.quitting {c.show("联动回退")}
+        }
+    }
+    func reply(_ phase:String,_ ok:Bool){
+        guard active else {return}
+        confirm=false
+        if !ok || !unlocked() || !c.blocks.isEmpty {
+            send("fail "+tx);abort();return
+        }
+        send("ok "+tx+" "+phase)
+    }
+    var retained:Bool {
+        guard let r=c.rescue,r.child.isRunning,fm.fileExists(atPath:r.ready.path) else {return false}
+        return Topology().retained(r.ticket.layout.keep.key)
+    }
+    func check(_ id:String,_ phase:String,_ extended:Bool){
+        guard tx==id else {return}
+        if c.busy {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.2){self.check(id,phase,extended)}
+        } else {reply(phase,extended ? Topology().extended && c.rescue==nil:retained)}
+    }
+    func verify(_ id:String,_ left:Int,_ hits:Int){
+        guard tx==id,!c.busy,Topology().extended,unlocked() else {if tx==id{reply("verify",false)};return}
+        if hits>=2 {reply("verify",true);return}
+        if left==0 || c.calibration.local==0 {
+            confirm=true;c.status="仅在共享屏已显示本机画面时确认";reveal?();return
+        }
+        c.worker.asyncAfter(deadline:.now()+0.38){
+            let f=Frame(self.c.ddc.poll().bytes)
+            DispatchQueue.main.async { self.verify(id,left-1,self.c.calibration.signal(f) == .here ? hits+1:0) }
+        }
+    }
+    func receive(_ line:String){
+        let a=line.split(separator:" ").map(String.init)
+        guard let phase=a.first else {return}
+        switch phase {
+        case "searching":code="";info="请在另一台电脑也开始配对";return
+        case "offline","unpaired":session="";code="";abort();info="对端离线  ·  本机功能可用";return
+        case "code" where a.count==3: code=a[1];info="请核对两台设备  ·  "+code;reveal?();return
+        case "online" where a.count==3: code="";session=a[2];info=(a[1]=="windows" ? "Windows":"Mac")+"  ·  已连接";return
+        default:break
+        }
+        guard a.count==3 else {return}
+        let id=a[1]
+        if phase=="prepare" {
+            guard !active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {send("fail "+id);return}
+            tx=id;target=a[2]=="target";released=false;c.reset(5)
+        }
+        guard id==tx else {return}
+        deadline=Date().addingTimeInterval(21)
+        DispatchQueue.main.asyncAfter(deadline:.now()+21.1){
+            if self.tx==id && Date()>self.deadline {self.stop();self.start(false)}
+        }
+        switch phase {
+        case "prepare":
+            c.status="正在准备目标屏幕"
+            if target && c.rescue != nil {c.show("联动预备")}
+            check(id,phase,target || c.rescue==nil)
+        case "release":
+            guard unlocked(),c.blocks.isEmpty,!c.busy else {reply(phase,false);return}
+            if target {reply(phase,Topology().extended);return}
+            if c.rescue != nil {reply(phase,retained);return}
+            if defaults.bool(forKey:"direct"),let n=c.calibration.other,let port=UInt8(exactly:n) {
+                let calibration=c.calibration
+                c.busy=true
+                c.worker.async {
+                    let here=calibration.signal(Frame(self.c.ddc.poll().bytes)) == .here
+                    let valid=DispatchQueue.main.sync {self.tx==id}
+                    let ok=here && valid && self.c.ddc.poll(setInput:port).bytes==[port]
+                    DispatchQueue.main.async {self.c.busy=false;if self.tx==id {self.reply(phase,ok)}}
+                }
+            } else {
+                released=true;c.hide(true);check(id,phase,false)
+            }
+        case "verify":
+            if target {verify(id,6,0)}
+            else {reply(phase,retained || (!released && defaults.bool(forKey:"direct") && Topology().extended))}
+        case "commit":
+            tx="";confirm=false;released=false;c.reset(8)
+            c.status=target ? "已切到本机":"已切到对端"
+            if target {c.mustSeeMac=false}
+            c.oinkDone=nil
+            c.scheduleOink(target ? .mac:.windows,delay:1)
+        case "abort":abort()
+        default:break
+        }
+    }
+}
+
+struct LinkBar:View {
+    @ObservedObject var peer:Peer
+    @ObservedObject var c:Controller
+    var body:some View {
+        VStack(spacing:9){
+            HStack {
+                Image(systemName:"desktopcomputer")
+                Text(peer.info).lineLimit(1).monospacedDigit()
+                Spacer()
+                Button("设置"){peer.setup()}.disabled(c.busy || c.rescue != nil || peer.active)
+                if peer.child != nil {Button("解除配对"){peer.forget()}.disabled(peer.active)}
+            }
+            HStack {
+                if peer.session.isEmpty {
+                    Button(peer.code.isEmpty ? "开始配对":"两边一致，确认配对"){
+                        if peer.code.isEmpty {peer.start(true)}
+                        else {peer.send("accept "+peer.code);peer.code="";peer.info="等待对端确认"}
+                    }.disabled(peer.code.isEmpty && peer.child != nil)
+                } else {
+                    Button(peer.confirm ? "已看到本机画面":"切到本机"){
+                        if peer.confirm {peer.reply("verify",Topology().extended && !c.busy)}
+                        else {peer.request(true)}
+                    }.disabled(!peer.confirm && (peer.active || c.busy))
+                    Button("切到对端"){peer.request(false)}.disabled(peer.active || c.busy)
+                }
+            }.buttonStyle(Face(fill:Color(hex:0x007C69),title:.white))
+        }.padding(.horizontal,22).padding(.top,14)
+    }
+}

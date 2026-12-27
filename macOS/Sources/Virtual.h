@@ -1,0 +1,3 @@
+#include <stdint.h>
+uint32_t attachCompanion(int w,int h,int pw,int ph,double hz);
+void releaseCompanion(void);

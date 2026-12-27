@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup>
+  <OutputType>WinExe</OutputType>
+  <TargetFramework>net10.0-windows</TargetFramework>
+  <UseWindowsForms>true</UseWindowsForms>
+  <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  <ApplicationIcon>../Assets/DeskPilot.ico</ApplicationIcon>
+  <ImplicitUsings>enable</ImplicitUsings>
+  <PublishSingleFile>true</PublishSingleFile>
+  <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+  <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+  <SelfContained>true</SelfContained>
+  <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  <Version>0.1.0-preview.1</Version>
+ </PropertyGroup>
+</Project>

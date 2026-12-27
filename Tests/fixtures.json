@@ -1,0 +1,79 @@
+{
+  "scope": "Windows calibration only. Recalibrate on Mac. The final two frames are synthetic.",
+  "frames": [
+    {
+      "name": "windows-input",
+      "hex": "6E 88 02 00 60 00 00 0E 00 06 DC",
+      "expected": "Here"
+    },
+    {
+      "name": "null-with-stale-tail",
+      "hex": "6E 80 BE 00 60 00 00 0E 00 06 DC",
+      "expected": "Away"
+    },
+    {
+      "name": "other-payload",
+      "hex": "6D 73 77 68 71 6C 28 31 29 29 00",
+      "expected": "Unknown"
+    },
+    {
+      "name": "invalid-checksum",
+      "hex": "6E 88 02 00 60 00 00 0E 00 06 00",
+      "expected": "Unknown"
+    },
+    {
+      "name": "read-error",
+      "hex": null,
+      "expected": "Unknown"
+    }
+  ],
+  "sequences": [
+    {
+      "start": "extended",
+      "samples": [
+        "Away",
+        "Away",
+        "Unknown",
+        "Away",
+        "Away",
+        "Away"
+      ],
+      "firstActionAtSample": 6,
+      "expected": "disableHKC"
+    },
+    {
+      "start": "autoDisabled",
+      "samples": [
+        "Away",
+        "Here",
+        "Unknown",
+        "Here",
+        "Here"
+      ],
+      "firstActionAtSample": 5,
+      "expected": "restoreHKC"
+    },
+    {
+      "start": "manualDisabled",
+      "samples": [
+        "Here",
+        "Here",
+        "Here"
+      ],
+      "firstActionAtSample": null,
+      "expected": "none"
+    },
+    {
+      "start": "extended",
+      "samples": [
+        "Unknown",
+        "Unknown",
+        "Unknown",
+        "Unknown",
+        "Unknown"
+      ],
+      "firstActionAtSample": null,
+      "expected": "none"
+    }
+  ]
+}
