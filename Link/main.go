@@ -191,7 +191,8 @@ func connect(dir, pin string, cert tls.Certificate) (peer, error) {
 	}
 	defer ln.Close()
 	id := ownID(cert)
-	ad, err := zeroconf.Register("DeskPilot-"+id[:12], service, "local.", ln.Addr().(*net.TCPAddr).Port, []string{"id=" + id}, nil)
+	instance, port := "DeskPilot-"+id[:12], ln.Addr().(*net.TCPAddr).Port
+	ad, err := zeroconf.Register(instance, service, "local.", port, []string{"id=" + id}, nil)
 	if err != nil {
 		return peer{}, err
 	}
@@ -200,6 +201,11 @@ func connect(dir, pin string, cert tls.Certificate) (peer, error) {
 	defer cancel()
 	ch := make(chan peer)
 	go find(ctx, ln, cert, pin, ch)
+	if runtime.GOOS == "windows" {
+		if host, err := os.Hostname(); err == nil {
+			go announceWindows(ctx, instance, host, id, port)
+		}
+	}
 	select {
 	case p := <-ch:
 		return p, nil
