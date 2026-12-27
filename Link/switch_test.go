@@ -54,7 +54,11 @@ func pair(t *testing.T) (*side, *side) {
 			return
 		}
 		s.p = peer{tc, id, lead}
-		s.p.session(s.dir, false, s.in, func(msg string) { s.out <- msg })
+		platform := "darwin"
+		if lead {
+			platform = "windows"
+		}
+		s.p.session(s.dir, platform, false, s.in, func(msg string) { s.out <- msg })
 	}
 	go func() {
 		c, e := l.Accept()
@@ -67,7 +71,11 @@ func pair(t *testing.T) (*side, *side) {
 		t.Fatal(e)
 	}
 	go serve(a, c, true)
-	x, y := a.read(t, "code")[1], b.read(t, "code")[1]
+	first, second := a.read(t, "code"), b.read(t, "code")
+	if first[2] != "darwin" || second[2] != "windows" {
+		t.Fatal("unexpected peer platforms")
+	}
+	x, y := first[1], second[1]
 	if x != y {
 		t.Fatal("comparison mismatch")
 	}

@@ -213,7 +213,7 @@ func (p peer) send(line string) bool {
 	return e == nil
 }
 
-func (p peer) session(dir string, paired bool, input <-chan string, emit func(string)) {
+func (p peer) session(dir, platform string, paired bool, input <-chan string, emit func(string)) {
 	done := make(chan struct{})
 	defer close(done)
 	defer p.c.Close()
@@ -224,7 +224,7 @@ func (p peer) session(dir string, paired bool, input <-chan string, emit func(st
 	if paired {
 		mode = "pinned"
 	}
-	if !p.send("hello " + runtime.GOOS + " " + mode) {
+	if !p.send("hello " + platform + " " + mode) {
 		return
 	}
 	var osName string
@@ -328,7 +328,7 @@ func main() {
 		}
 		p, err := connect(dir, string(pin), cert)
 		if err == nil {
-			p.session(dir, len(pin) > 0, input, func(line string) { fmt.Println(line) })
+			p.session(dir, runtime.GOOS, len(pin) > 0, input, func(line string) { fmt.Println(line) })
 		}
 		time.Sleep(2 * time.Second)
 	}
