@@ -8,3 +8,5 @@ swiftc macOS/Sources/{Rules,Oink}.swift Tests/OinkTest.swift -o build/oink
 build/oink
 swiftc macOS/Sources/Placement.swift Tests/Geometry.swift -o build/geometry
 build/geometry
+swiftc macOS/Sources/{Rules,Handoff}.swift Tests/HandoffTest.swift -o build/handoff
+build/handoff

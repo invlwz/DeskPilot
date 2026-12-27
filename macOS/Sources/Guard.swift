@@ -50,6 +50,7 @@ final class Rescue {
         } catch {return false}
         return false
     }
+    var running:Bool {child.isRunning && fm.fileExists(atPath:ready.path)}
     func beat(){
         try? fm.setAttributes([.modificationDate:Date()],ofItemAtPath:ready.path)
     }
@@ -64,7 +65,7 @@ final class Rescue {
         let start=ProcessInfo.processInfo.systemUptime
         append("READY pid=\(getpid()) parent=\(t.parent) limit=\(t.limit) \(Topology().description)",to:log)
         do {try Data(token.utf8).write(to:ready,options:.atomic)} catch {exit(3)}
-        var cause="", missing=0
+        var cause="", missing=0, hiddenSince:Double?, requestedAt:Double?
         while true {
             RunLoop.current.run(until:Date(timeIntervalSinceNow:0.25))
             guard let a=try? fm.attributesOfItem(atPath:ready.path), let date=a[.modificationDate] as? Date else {
@@ -72,6 +73,8 @@ final class Rescue {
             }
             let now=ProcessInfo.processInfo.systemUptime-start
             let view=Topology()
+            if view.active.contains(where:isShared) {hiddenSince=nil;requestedAt=nil}
+            else if hiddenSince==nil {hiddenSince=now}
             let hasPad=view.online.contains {id in
                 isKeep(id) && uuid(id)==t.layout.keep.key &&
                   (view.active.contains(id) || view.active.contains {helper($0) && CGDisplayMirrorsDisplay(id)==$0})
@@ -79,8 +82,17 @@ final class Rescue {
             missing = hasPad ? 0 : missing+1
             if kill(t.parent,0) != 0 || getppid() != t.parent {cause="parent exited"}
             else if missing>=3 {cause="retained display lost"}
-            else if t.limit>0 && now>=t.limit {cause="timeout"}
-            else if t.limit==0 && Date().timeIntervalSince(date)>12 {cause="heartbeat lost"}
+            else if Date().timeIntervalSince(date)>12 {cause="heartbeat lost"}
+            else if t.limit>0, let hiddenSince, now-hiddenSince>=t.limit {
+                // Let the live parent keep the mirror while HDMI reconnects.
+                if let requestedAt {
+                    if now-requestedAt>=5 {cause="timeout"}
+                } else {
+                    requestedAt=now
+                    let result=t.layout.reconnect()
+                    append("timed recovery enable=\(result)",to:log)
+                }
+            }
             if !cause.isEmpty {break}
         }
         defer { try? fm.removeItem(at:ready) }

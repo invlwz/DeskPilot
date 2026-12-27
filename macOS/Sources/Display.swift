@@ -32,6 +32,15 @@ struct Topology {
         online.count==2 && Set(active)==Set(online) && online.contains(where:isShared) && online.contains(where:isKeep)
           && online.allSatisfy { CGDisplayIsInMirrorSet($0)==0 && CGDisplayIsAsleep($0)==0 && CGDisplayIsActive($0) != 0 }
     }
+    // Only our own follower may mirror the bound Sidecar display. Never accept
+    // an unrelated mirror, a fallback headless display, or a third desktop.
+    var protectedPair:Bool {
+        guard online.count==3,active.count==2,let k=online.first(where:isKeep),sidecar(k),
+              let d=online.first(where:isShared), let v=online.first(where:helper), v==companionID(),
+              Set(active)==Set([k,d]), CGDisplayMirrorsDisplay(v)==k,CGDisplayMirrorsDisplay(k)==0,
+              CGDisplayIsInMirrorSet(d)==0 else {return false}
+        return active.allSatisfy { CGDisplayIsAsleep($0)==0 && CGDisplayIsActive($0) != 0 }
+    }
     func retained(_ keep:String)->Bool {
         guard let i=online.first(where:isKeep), uuid(i)==keep, online.filter(isKeep).count==1,
               active.count==1, let main=active.first, main==CGMainDisplayID(),
@@ -78,9 +87,8 @@ struct Layout:Codable,Equatable {
         guard t.extended, let h=t.online.first(where:isShared),let i=t.online.first(where:isKeep) else { return false }
         return target.correct(h) && keep.correct(i)
     }
-    func disable()->Bool {
-        guard let enableDisplay, unlocked(), Layout()==self else {return false}
-        if !sidecar(keep.id) {return configure {enableDisplay($0,target.id,false)==0}}
+    func mirrorSidecar()->Bool {
+        guard unlocked(),Layout()==self,sidecar(keep.id) else {return false}
         let v=attachCompanion(Int32(keep.width),Int32(keep.height),Int32(keep.pw),Int32(keep.ph),keep.hz)
         guard v != 0 else {return false}
         for _ in 0..<20 {
@@ -92,9 +100,34 @@ struct Layout:Codable,Equatable {
               t.active.contains(keep.id),CGDisplayIsAsleep(keep.id)==0,unlocked(),
               configure({ CGConfigureDisplayMirrorOfDisplay($0,v,keep.id) == .success }) else {releaseCompanion();return false}
         usleep(400000)
-        guard CGDisplayMirrorsDisplay(v)==keep.id, Set(Topology().active)==Set([keep.id,target.id]), unlocked(),
-              configure({ enableDisplay($0,target.id,false)==0 }) else { releaseCompanion(); return false }
+        guard Topology().protectedPair, unlocked() else {releaseCompanion();return false}
         return true
+    }
+    func disable(reuse:Bool=false)->Bool {
+        guard let enableDisplay, unlocked() else {return false}
+        if reuse {
+            guard Topology().protectedPair else {return false}
+        } else {
+            guard Layout()==self else {return false}
+            if sidecar(keep.id) && !mirrorSidecar() {return false}
+        }
+        let t=Topology()
+        guard let d=t.active.first(where:isShared), let k=t.active.first(where:isKeep),
+              uuid(k)==keep.key, uuid(d)==target.key, unlocked(),
+              sidecar(k) ? t.protectedPair : t.extended,
+              configure({enableDisplay($0,d,false)==0}) else {
+            if !reuse && t.active.contains(where:isShared) {releaseCompanion()}
+            return false
+        }
+        return true
+    }
+    func reconnectProtected()->Bool {
+        guard reconnect() else {return false}
+        for _ in 0..<50 {
+            if Topology().protectedPair {return true}
+            usleep(100000)
+        }
+        return false
     }
     // Resolve a previously verified ID even if absent from the online list.
     func reconnect()->Bool {

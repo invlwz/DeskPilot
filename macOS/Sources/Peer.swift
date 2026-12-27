@@ -11,13 +11,31 @@ final class Peer:ObservableObject {
     @Published var session=""
     @Published var tx=""
     @Published var confirm=false
+    @Published var notice=""
+    @Published var pending=false
+    private var step=""
+    private var accepted=false
+    private var noticeID=0
+    private func feedback(_ text:String, seconds:Double=25) {
+        noticeID+=1
+        let id=noticeID
+        notice=text
+        if text.isEmpty {return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+seconds) { [weak self] in
+            guard let self,self.noticeID==id else {return}
+            self.pending=false
+            self.notice=""
+        }
+    }
     var target=false, released=false, recovering=false
     var active:Bool {!tx.isEmpty}
     var deadline=Date()
+    var verification:InputWindow?
+    var offered=false
     var key:EventHotKeyRef?
     func attach(_ owner:Controller){
         c=owner
-        if fm.fileExists(atPath:dir.appendingPathComponent("peer").path){start(false)}
+        if !CommandLine.arguments.contains("--check-mirror") {resumeLink()}
         var event=EventTypeSpec(eventClass:OSType(kEventClassKeyboard),eventKind:UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(),{_,_,ptr in
             guard let ptr else {return noErr}
@@ -26,6 +44,9 @@ final class Peer:ObservableObject {
             return noErr
         },1,&event,Unmanaged.passUnretained(self).toOpaque(),nil)
         hotkey()
+    }
+    func resumeLink() {
+        if fm.fileExists(atPath:dir.appendingPathComponent("peer").path){start(false)}
     }
     func hotkey(){
         if let key {UnregisterEventHotKey(key); self.key=nil}
@@ -77,11 +98,34 @@ final class Peer:ObservableObject {
         }
     }
     func request(_ local:Bool){
-        guard !session.isEmpty,!active,!c.busy,unlocked() else {return}
+        guard !pending,!active else {return}
+        guard !session.isEmpty else {feedback("对端离线，请检查连接");return}
+        guard !c.busy,!recovering,unlocked(),c.blocks.isEmpty else {feedback("请等待本机解锁或完成当前操作");return}
+        pending=true
+        feedback("请求已发出，等待响应")
+        let id=noticeID
+        record("联动请求 "+(local ? "本机":"对端"))
         send((local ? "take ":"give ")+session)
+        DispatchQueue.main.asyncAfter(deadline:.now()+4) { [weak self] in
+            guard let self,self.noticeID==id,self.pending else {return}
+            self.pending=false
+            self.feedback("未收到响应，请检查两端连接")
+        }
     }
     func abort(){
+        if pending {pending=false;feedback("请求中断，请检查两端连接")}
         guard active else {return}
+        if step=="prepare" {
+            feedback(accepted ? "对端未就绪，请查绑定和扩展模式" : "本机未就绪，请查保留屏和绑定")
+        } else if step=="release" {
+            feedback("输出切换中断，请检查保留屏")
+        } else {
+            feedback("未确认画面，切换已取消")
+        }
+        record("联动中断 stage=\(step) localOK=\(accepted)")
+        record("联动 \(tx.prefix(6)) 取消 released=\(released)")
+        verification=nil
+        c.hold?.begin()
         let shouldRestore=released
         tx="";confirm=false;released=false;c.reset(25)
         c.status="未确认画面，已取消切换"
@@ -98,9 +142,12 @@ final class Peer:ObservableObject {
     func reply(_ phase:String,_ ok:Bool){
         guard active else {return}
         confirm=false
+        verification=nil
+        record("联动 \(tx.prefix(6)) reply=\(phase) ok=\(ok)")
         if !ok || !unlocked() || !c.blocks.isEmpty {
             send("fail "+tx);abort();return
         }
+        accepted=true
         send("ok "+tx+" "+phase)
     }
     var retained:Bool {
@@ -111,36 +158,78 @@ final class Peer:ObservableObject {
         guard tx==id else {return}
         if c.busy {
             DispatchQueue.main.asyncAfter(deadline:.now()+0.2){self.check(id,phase,extended)}
-        } else {reply(phase,extended ? Topology().extended && c.rescue==nil:retained)}
+        } else {reply(phase,extended ? (target ? targetReady:c.outputReady):retained)}
     }
-    func verify(_ id:String,_ left:Int,_ hits:Int){
-        guard tx==id,!c.busy,Topology().extended,unlocked() else {if tx==id{reply("verify",false)};return}
-        if hits>=2 {reply("verify",true);return}
-        if left==0 || c.calibration.local==0 {
-            confirm=true;c.status="仅在共享屏已显示本机画面时确认";reveal?();return
+    func failCurrent() {
+        if active {reply("guard",false)}
+    }
+    var targetReady:Bool {
+        let t=Topology()
+        if t.online.contains(where:sidecar) {return c.hold != nil && c.outputReady}
+        return c.outputReady
+    }
+    func verify(_ id:String) {
+        guard id==tx,let window=verification else {return}
+        guard !c.busy, unlocked(), c.blocks.isEmpty else {reply("verify",false);return}
+        let now=ProcessInfo.processInfo.systemUptime
+        let ready=targetReady
+        if !ready {confirm=false}
+        if (window.offerConfirmation(now) || c.calibration.local==0) && ready && !confirm {
+            confirm=true
+            c.status="仍在检测，仅在共享屏显示 Mac 后手动确认"
+            if !offered {offered=true;reveal?()}
         }
-        c.worker.asyncAfter(deadline:.now()+0.38){
-            let f=Frame(self.c.ddc.poll().bytes)
-            DispatchQueue.main.async { self.verify(id,left-1,self.c.calibration.signal(f) == .here ? hits+1:0) }
+        if window.expired(now) {
+            record("联动 \(id.prefix(6)) 自动检测已到时，等待最终确认")
+            return
         }
+        let epoch=c.generation
+        let poll=ready && c.calibration.local != 0
+        c.worker.asyncAfter(deadline:.now()+0.35){
+            let sample=poll ? self.c.ddc.poll():Sample(service:"waiting",bytes:[])
+            DispatchQueue.main.async { [self] in
+                guard id==tx, var next=verification else {return}
+                let signal=c.calibration.signal(Frame(sample.bytes))
+                let connected=poll && epoch==c.generation && targetReady
+                let time=ProcessInfo.processInfo.systemUptime
+                let ok=next.sample(signal,at:time,epoch:c.generation,connected:connected)
+                verification=next
+                record("联动 \(id.prefix(6)) verify ms=\(Int((time-next.start)*1000)) ready=\(connected) input=\(signal.rawValue) hits=\(next.hits)")
+                if ok {reply("verify",true)}
+                else {verify(id)}
+            }
+        }
+    }
+    func manualConfirm() {
+        guard confirm, verification != nil, targetReady, !c.busy else {return}
+        record("联动 \(tx.prefix(6)) 共享屏人工确认")
+        reply("verify",true)
     }
     func receive(_ line:String){
         let a=line.split(separator:" ").map(String.init)
         guard let phase=a.first else {return}
         switch phase {
         case "searching":code="";info="请在另一台电脑也开始配对";return
-        case "offline","unpaired":session="";code="";abort();info="对端离线  ·  本机功能可用";return
+        case "offline","unpaired":if !session.isEmpty {record("联动离线")};session="";code="";abort();info="对端离线  ·  本机功能可用";return
         case "code" where a.count==3: code=a[1];info="请核对两台设备  ·  "+code;reveal?();return
-        case "online" where a.count==3: code="";session=a[2];info=(a[1]=="windows" ? "Windows":"Mac")+"  ·  已连接";return
+        case "online" where a.count==3: record("联动在线 "+a[1]);code="";session=a[2];info=(a[1]=="windows" ? "Windows":"Mac")+"  ·  已连接";return
         default:break
         }
         guard a.count==3 else {return}
         let id=a[1]
         if phase=="prepare" {
-            guard !active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {send("fail "+id);return}
+            pending=false
+            guard !active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {
+                feedback(targetUUID.isEmpty ? "请先绑定共享屏":"本机暂未就绪，请稍后重试")
+                record("联动拒绝 prepare busy=\(c.busy) bound=\(!targetUUID.isEmpty)")
+                send("fail "+id);return
+            }
+            feedback("")
             tx=id;target=a[2]=="target";released=false;c.reset(5)
         }
         guard id==tx else {return}
+        record("联动 \(id.prefix(6)) \(phase) \(a[2])")
+        if ["prepare","release","verify"].contains(phase) {step=phase;accepted=false}
         deadline=Date().addingTimeInterval(21)
         DispatchQueue.main.asyncAfter(deadline:.now()+21.1){
             if self.tx==id && Date()>self.deadline {self.stop();self.start(false)}
@@ -148,11 +237,12 @@ final class Peer:ObservableObject {
         switch phase {
         case "prepare":
             c.status="正在准备目标屏幕"
-            if target && c.rescue != nil {c.show("联动预备")}
+            if !target {c.status="等待对端准备共享屏"}
+            if target {c.prepareTarget()}
             check(id,phase,target || c.rescue==nil)
         case "release":
             guard unlocked(),c.blocks.isEmpty,!c.busy else {reply(phase,false);return}
-            if target {reply(phase,Topology().extended);return}
+            if target {reply(phase,targetReady);return}
             if c.rescue != nil {reply(phase,retained);return}
             if defaults.bool(forKey:"direct"),let n=c.calibration.other,let port=UInt8(exactly:n) {
                 let calibration=c.calibration
@@ -167,14 +257,23 @@ final class Peer:ObservableObject {
                 released=true;c.hide(true);check(id,phase,false)
             }
         case "verify":
-            if target {verify(id,6,0)}
+            if target {
+                verification=InputWindow(start:ProcessInfo.processInfo.systemUptime)
+                offered=false
+                c.status="正在等待共享屏切回 Mac"
+                verify(id)
+            }
             else {reply(phase,retained || (!released && defaults.bool(forKey:"direct") && Topology().extended))}
         case "commit":
             tx="";confirm=false;released=false;c.reset(8)
             c.status=target ? "已切到本机":"已切到对端"
+            feedback(c.status,seconds:7)
             if target {c.mustSeeMac=false}
             c.oinkDone=nil
-            c.scheduleOink(target ? .mac:.windows,delay:1)
+            if target,let h=c.hold {
+                h.confirmed=true
+                h.syncAfter = .mac
+            } else {c.scheduleOink(target ? .mac:.windows,delay:1)}
         case "abort":abort()
         default:break
         }
@@ -188,9 +287,10 @@ struct LinkBar:View {
         VStack(spacing:9){
             HStack {
                 Image(systemName:"desktopcomputer")
-                Text(peer.info).lineLimit(1).monospacedDigit()
+                Text(peer.notice.isEmpty || !peer.code.isEmpty ? peer.info:peer.notice)
+                    .lineLimit(1).minimumScaleFactor(0.85).monospacedDigit()
                 Spacer()
-                Button("设置"){peer.setup()}.disabled(c.busy || c.rescue != nil || peer.active)
+                Button("设置"){peer.setup()}.disabled(c.busy || c.rescue != nil || c.hold != nil || peer.active)
                 if peer.child != nil {Button("解除配对"){peer.forget()}.disabled(peer.active)}
             }
             HStack {
@@ -201,10 +301,10 @@ struct LinkBar:View {
                     }.disabled(peer.code.isEmpty && peer.child != nil)
                 } else {
                     Button(peer.confirm ? "已看到本机画面":"切到本机"){
-                        if peer.confirm {peer.reply("verify",Topology().extended && !c.busy)}
+                        if peer.confirm {peer.manualConfirm()}
                         else {peer.request(true)}
-                    }.disabled(!peer.confirm && (peer.active || c.busy))
-                    Button("切到对端"){peer.request(false)}.disabled(peer.active || c.busy)
+                    }.disabled(!peer.confirm && (peer.active || peer.pending || c.busy))
+                    Button("切到对端"){peer.request(false)}.disabled(peer.active || peer.pending || c.busy)
                 }
             }.buttonStyle(Face(fill:Color(hex:0x007C69),title:.white))
         }.padding(.horizontal,22).padding(.top,14)
