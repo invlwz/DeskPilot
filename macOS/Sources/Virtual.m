@@ -11,6 +11,7 @@
 - (void)setQueue:(dispatch_queue_t)queue;
 @end
 static id companion;
+uint32_t companionID(void) { return companion ? [companion displayID] : 0; }
 void releaseCompanion(void) { companion=nil; }
 uint32_t attachCompanion(int w,int h,int pw,int ph,double hz) {
     if(companion) return 0;

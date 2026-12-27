@@ -2,7 +2,7 @@ import AppKit
 extension Peer {
     func setup(){
         let t=Topology()
-        guard !active,c.rescue==nil,!c.busy else {return}
+        guard !active,c.rescue==nil,c.hold==nil,!c.busy else {return}
         guard t.online.count==2,Set(t.online)==Set(t.active),
               t.online.allSatisfy({CGDisplayIsInMirrorSet($0)==0 && !helper($0)}),
               let d=t.active.first(where:{CGDisplayIsBuiltin($0)==0 && !sidecar($0)}),

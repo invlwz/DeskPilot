@@ -53,6 +53,7 @@ final class Controller:ObservableObject {
     var oinkDone: Workstation?
     var oinkGeneration = 0
     var rescue:Rescue?
+    var hold:MirrorHold?
     var role=Role.extended
     var decision=Decision()
     var next=Date(), stable=Date(), lastPoll=Date.distantPast
@@ -135,10 +136,15 @@ final class Controller:ObservableObject {
         canShow=safe && rescue != nil
         let hasPad=t.online.contains(where:isKeep)
         detail=(defaults.string(forKey:"displayName") ?? "请先绑定共享屏")+(hasPad || targetUUID.isEmpty ? "" : "（保留屏未连接）")
+        if let hold {observeMirror(hold,t,safe:safe);return}
         if let r=rescue {
             r.beat()
             if t.active.contains(where:isShared) {
-                record("系统已恢复 共享屏，解除管理")
+                if companionID() != 0 && r.running {
+                    show("系统恢复")
+                    return
+                }
+                record("系统已恢复共享屏，解除管理")
                 releaseCompanion()
                 clear()
                 reset(25)
@@ -234,20 +240,23 @@ final class Controller:ObservableObject {
     }
     func hide(_ auto:Bool){
         if !auto && peer.active {return}
-        guard !busy,blocks.isEmpty,unlocked(),rescue==nil,let layout=Layout() else {return}
+        let existing=hold
+        guard !busy,blocks.isEmpty,unlocked(),rescue==nil,let layout=existing?.guardProcess.ticket.layout ?? Layout() else {return}
+        if existing != nil && !outputReady {return}
         busy=true
         status="正在将桌面收回 保留屏"
         reset(1)
-        let r=Rescue(layout,support,seconds:0)
+        let r=existing?.guardProcess ?? Rescue(layout,support,seconds:guardLimit)
         recoveryAttempted=false
-        guard r.arm() else {
+        guard existing != nil || r.arm() else {
             busy=false;fail("回退保护未就绪");return
         }
-        record("回退就绪 pid=\(r.child.processIdentifier) \(layout)")
+        record("回退就绪 pid=\(r.child.processIdentifier) limit=\(r.ticket.limit)")
+        hold=nil
         rescue=r
         role=auto ? .autoDisabled:.manualDisabled
         worker.async { [self] in
-            let sent=r.child.isRunning && layout.disable()
+            let sent=r.running && layout.disable(reuse:existing != nil)
             usleep(550000)
             let ok=sent && layout.verifiedInNewProcess(false)
             DispatchQueue.main.async { [self] in
@@ -261,7 +270,10 @@ final class Controller:ObservableObject {
                     else if auto && !peer.active {scheduleOink(.windows, delay: 1.6)}
                 } else {
                     fail("收回未通过验证")
-                    if sent {show("安全恢复")}
+                    if let existing, !sent {
+                        rescue=nil;role = .extended;hold=existing
+                        if quitting {finishForExit()}
+                    } else if sent {show("安全恢复")}
                     else {clear();if quitting {NSApp.reply(toApplicationShouldTerminate:true)}}
                 }
             }
@@ -275,6 +287,10 @@ final class Controller:ObservableObject {
         r.beat()
         status="正在恢复扩展显示"
         record(reason+" 开始")
+        if !quitting && companionID() != 0 && r.running {
+            protectReconnect(r,reason:reason)
+            return
+        }
         worker.async { [self] in
             let layout=r.ticket.layout
             let sent=layout.restore()

@@ -21,7 +21,9 @@ final class Delegate:NSObject,NSApplicationDelegate {
             self.showPanel(fromClick:false)
         }
         record("菜单栏已就绪 登录启动=\(controller.login)")
-        if CommandLine.arguments.contains("--check-guard"),let l=Layout(){
+        if CommandLine.arguments.contains("--check-mirror") {
+            controller.checkMirror()
+        } else if CommandLine.arguments.contains("--check-guard"),let l=Layout(){
             let check=Rescue(l,support,seconds:3)
             let armed=check.arm()
             record("保护进程自检 ready=\(armed) verify=\(l.verifiedInNewProcess(true))")
@@ -62,9 +64,9 @@ final class Delegate:NSObject,NSApplicationDelegate {
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         controller?.peer.stop()
-        guard let c=controller,c.rescue != nil else {return .terminateNow}
+        guard let c=controller,c.rescue != nil || c.hold != nil else {return .terminateNow}
         c.quitting=true
-        if !c.busy {c.show("退出恢复")}
+        c.finishForExit()
         return .terminateLater
     }
 }
