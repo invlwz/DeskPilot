@@ -496,16 +496,31 @@ class Pilot : Form
         {
             if (target)
             {
+                // Auto-search can briefly unplug the target and take most of the
+                // 18-second Link stage. Keep sampling after offering manual confirmation.
                 int seen = 0;
-                for (int j = 0; j < 6 && cfg.Local != 0; j++)
+                var elapsed = Stopwatch.StartNew();
+                bool offered = false;
+                status.Text = "等待显示器自动切换输入";
+                while (cfg.Local != 0 && elapsed.Elapsed < TimeSpan.FromSeconds(16))
                 {
-                    await Task.Delay(450); if (tx != id) return;
-                    var n = await Task.Run(() => Signal.Read(cfg)); if (tx != id) return;
-                    seen = n == cfg.Local ? seen + 1 : 0;
-                    if (seen == 2) break;
+                    await Task.Delay(450);
+                    if (tx != id || offered && !waiting) return;
+                    if (!Unlocked()) { Fail(); return; }
+                    int n = await Task.Run(() => Signal.Read(cfg));
+                    if (tx != id || offered && !waiting) return;
+                    if (!Unlocked()) { Fail(); return; }
+                    if (Input.Transition(ref seen, Input.Classify(n, cfg.Local, cfg.Other, cfg.EmptyIsAway), true))
+                    {
+                        if (Snapshot.Read().Matches(cfg.Key)) { ok = true; waiting = false; break; }
+                    }
+                    if (!offered && elapsed.Elapsed >= TimeSpan.FromSeconds(4) && Snapshot.Read().Matches(cfg.Key))
+                    {
+                        status.Text = "仍在检测，仅在共享屏已显示本机时确认";
+                        offered = waiting = true; ActivatePanel();
+                    }
                 }
-                ok = Unlocked() && Snapshot.Read().Matches(cfg.Key);
-                if (ok && seen < 2)
+                if (!ok && Unlocked() && Snapshot.Read().Matches(cfg.Key))
                 {
                     status.Text = "仅在共享屏已显示本机画面时确认"; waiting = true; ActivatePanel(); return;
                 }
