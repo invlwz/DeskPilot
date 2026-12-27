@@ -11,6 +11,22 @@ final class Peer:ObservableObject {
     @Published var session=""
     @Published var tx=""
     @Published var confirm=false
+    @Published var notice=""
+    @Published var pending=false
+    private var step=""
+    private var accepted=false
+    private var noticeID=0
+    private func feedback(_ text:String, seconds:Double=25) {
+        noticeID+=1
+        let id=noticeID
+        notice=text
+        if text.isEmpty {return}
+        DispatchQueue.main.asyncAfter(deadline:.now()+seconds) { [weak self] in
+            guard let self,self.noticeID==id else {return}
+            self.pending=false
+            self.notice=""
+        }
+    }
     var target=false, released=false, recovering=false
     var active:Bool {!tx.isEmpty}
     var deadline=Date()
@@ -82,11 +98,31 @@ final class Peer:ObservableObject {
         }
     }
     func request(_ local:Bool){
-        guard !session.isEmpty,!active,!c.busy,unlocked() else {return}
+        guard !pending,!active else {return}
+        guard !session.isEmpty else {feedback("对端离线，请检查连接");return}
+        guard !c.busy,!recovering,unlocked(),c.blocks.isEmpty else {feedback("请等待本机解锁或完成当前操作");return}
+        pending=true
+        feedback("请求已发出，等待响应")
+        let id=noticeID
+        record("联动请求 "+(local ? "本机":"对端"))
         send((local ? "take ":"give ")+session)
+        DispatchQueue.main.asyncAfter(deadline:.now()+4) { [weak self] in
+            guard let self,self.noticeID==id,self.pending else {return}
+            self.pending=false
+            self.feedback("未收到响应，请检查两端连接")
+        }
     }
     func abort(){
+        if pending {pending=false;feedback("请求中断，请检查两端连接")}
         guard active else {return}
+        if step=="prepare" {
+            feedback(accepted ? "对端未就绪，请查绑定和扩展模式" : "本机未就绪，请查保留屏和绑定")
+        } else if step=="release" {
+            feedback("输出切换中断，请检查保留屏")
+        } else {
+            feedback("未确认画面，切换已取消")
+        }
+        record("联动中断 stage=\(step) localOK=\(accepted)")
         record("联动 \(tx.prefix(6)) 取消 released=\(released)")
         verification=nil
         c.hold?.begin()
@@ -111,6 +147,7 @@ final class Peer:ObservableObject {
         if !ok || !unlocked() || !c.blocks.isEmpty {
             send("fail "+tx);abort();return
         }
+        accepted=true
         send("ok "+tx+" "+phase)
     }
     var retained:Bool {
@@ -181,11 +218,18 @@ final class Peer:ObservableObject {
         guard a.count==3 else {return}
         let id=a[1]
         if phase=="prepare" {
-            guard !active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {send("fail "+id);return}
+            pending=false
+            guard !active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {
+                feedback(targetUUID.isEmpty ? "请先绑定共享屏":"本机暂未就绪，请稍后重试")
+                record("联动拒绝 prepare busy=\(c.busy) bound=\(!targetUUID.isEmpty)")
+                send("fail "+id);return
+            }
+            feedback("")
             tx=id;target=a[2]=="target";released=false;c.reset(5)
         }
         guard id==tx else {return}
         record("联动 \(id.prefix(6)) \(phase) \(a[2])")
+        if ["prepare","release","verify"].contains(phase) {step=phase;accepted=false}
         deadline=Date().addingTimeInterval(21)
         DispatchQueue.main.asyncAfter(deadline:.now()+21.1){
             if self.tx==id && Date()>self.deadline {self.stop();self.start(false)}
@@ -193,6 +237,7 @@ final class Peer:ObservableObject {
         switch phase {
         case "prepare":
             c.status="正在准备目标屏幕"
+            if !target {c.status="等待对端准备共享屏"}
             if target {c.prepareTarget()}
             check(id,phase,target || c.rescue==nil)
         case "release":
@@ -222,6 +267,7 @@ final class Peer:ObservableObject {
         case "commit":
             tx="";confirm=false;released=false;c.reset(8)
             c.status=target ? "已切到本机":"已切到对端"
+            feedback(c.status,seconds:7)
             if target {c.mustSeeMac=false}
             c.oinkDone=nil
             if target,let h=c.hold {
@@ -241,7 +287,8 @@ struct LinkBar:View {
         VStack(spacing:9){
             HStack {
                 Image(systemName:"desktopcomputer")
-                Text(peer.info).lineLimit(1).monospacedDigit()
+                Text(peer.notice.isEmpty || !peer.code.isEmpty ? peer.info:peer.notice)
+                    .lineLimit(1).minimumScaleFactor(0.85).monospacedDigit()
                 Spacer()
                 Button("设置"){peer.setup()}.disabled(c.busy || c.rescue != nil || c.hold != nil || peer.active)
                 if peer.child != nil {Button("解除配对"){peer.forget()}.disabled(peer.active)}
@@ -256,8 +303,8 @@ struct LinkBar:View {
                     Button(peer.confirm ? "已看到本机画面":"切到本机"){
                         if peer.confirm {peer.manualConfirm()}
                         else {peer.request(true)}
-                    }.disabled(!peer.confirm && (peer.active || c.busy))
-                    Button("切到对端"){peer.request(false)}.disabled(peer.active || c.busy)
+                    }.disabled(!peer.confirm && (peer.active || peer.pending || c.busy))
+                    Button("切到对端"){peer.request(false)}.disabled(peer.active || peer.pending || c.busy)
                 }
             }.buttonStyle(Face(fill:Color(hex:0x007C69),title:.white))
         }.padding(.horizontal,22).padding(.top,14)
