@@ -11,6 +11,6 @@
   <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   <SelfContained>true</SelfContained>
   <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-  <Version>0.1.0-preview.1</Version>
+  <Version>0.1.0-preview.2</Version>
  </PropertyGroup>
 </Project>
