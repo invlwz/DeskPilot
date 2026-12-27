@@ -6,6 +6,10 @@ struct InputWindow {
     private(set) var hits = 0
     private var last: TimeInterval?
     private var epoch: Int?
+    init(start: TimeInterval) {
+        self.start = start
+    }
+
     func expired(_ now: TimeInterval) -> Bool { now - start >= 16 }
     func offerConfirmation(_ now: TimeInterval) -> Bool { now - start >= 5 }
     mutating func sample(_ signal: Signal, at now: TimeInterval, epoch: Int, connected: Bool) -> Bool {
