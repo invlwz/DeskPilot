@@ -21,6 +21,7 @@ internal static class Nvidia
     static extern IntPtr Query(uint id);
     delegate int Init();
     delegate int Enumerate([Out] IntPtr[] gpus, out int n);
+    delegate int FindDisplay([MarshalAs(UnmanagedType.LPStr)] string source, out IntPtr display);
     delegate int Connected(IntPtr gpu, out uint mask);
     delegate int Transfer(IntPtr gpu, ref I2C packet);
     static T Api<T>(uint id) where T : class { return (T)(object)Marshal.GetDelegateForFunctionPointer(Query(id), typeof(T)); }
@@ -45,20 +46,37 @@ internal static class Nvidia
         }
         finally { pin.Free(); }
     }
-    public static string Poll()
+    // Resolve the selected GDI display while it is still attached. GPU/display
+    // handles can expire after a topology change, so retain only the output bit.
+    static bool Gpu(out IntPtr gpu)
     {
+        gpu = IntPtr.Zero;
         if (!initialized) initialized = Api<Init>(0x0150e828)() == 0;
-        if (!initialized) return "init error";
-        IntPtr[] gpus = new IntPtr[64]; int n; uint mask;
-        if (Api<Enumerate>(0xe5ac921f)(gpus, out n) != 0 || n != 1) return "gpu error";
-        if (Api<Connected>(0x1730bfc9)(gpus[0], out mask) != 0 || mask == 0 || (mask & (mask - 1)) != 0) return "mask=" + mask;
-        // DDC/CI Get VCP Feature 0x60. No Set VCP commands.
-        byte[] req = { 0x51, 0x82, 1, 0x60, 0 }; req[4] = (byte)(0x6e ^ 0x51 ^ 0x82 ^ 1 ^ 0x60);
-        int w = Io(0xe812eb07, gpus[0], mask, req);
-        if (w != 0) return mask + ":send=" + w;
+        var devices = new IntPtr[64];
+        if (!initialized || Api<Enumerate>(0xe5ac921f)(devices, out int count) != 0 || count != 1) return false;
+        gpu = devices[0];
+        return true;
+    }
+    public static uint Output(string source)
+    {
+        if (string.IsNullOrEmpty(source) || !Gpu(out _) ||
+            Api<FindDisplay>(0x35c29134)(source, out var display) != 0 ||
+            Api<Connected>(0xd995937e)(display, out uint bit) != 0 ||
+            !Input.SingleOutput(bit)) return 0;
+        return bit;
+    }
+
+    // null means this route is unavailable. An invalid response is an unknown
+    // sample, never a reason to reuse bytes from the previous transaction.
+    public static int? Poll(uint bit)
+    {
+        if (!Input.SingleOutput(bit) || !Gpu(out var gpu) ||
+            Api<Connected>(0x1730bfc9)(gpu, out uint mask) != 0 || (mask & bit) == 0) return null;
+        byte[] request = [0x51, 0x82, 1, 0x60, 0];
+        request[4] = (byte)(0x6e ^ 0x51 ^ 0x82 ^ 1 ^ 0x60);
+        if (Io(0xe812eb07, gpu, bit, request) != 0) return null;
         Thread.Sleep(65);
-        byte[] result = new byte[11];
-        int r = Io(0x2fde12c5, gpus[0], mask, result);
-        return mask + ":read=" + r + " " + BitConverter.ToString(result);
+        byte[] response = new byte[11];
+        return Io(0x2fde12c5, gpu, bit, response) == 0 ? Input.Decode(response) : null;
     }
 }

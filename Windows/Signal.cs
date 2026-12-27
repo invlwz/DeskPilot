@@ -47,21 +47,39 @@ static class Signal
         }, IntPtr.Zero);
         return result;
     }
-    public static bool Direct(Config cfg) => cfg.Direct && cfg.Other > 0 && cfg.Other != cfg.Local && cfg.Local > 0 &&
-        Vcp(cfg.Key) == cfg.Local && Vcp(cfg.Key, cfg.Other) == cfg.Other;
-    public static int Read(Config cfg)
+    static readonly object bus = new();
+    public static bool Direct(Config cfg)
     {
-        if (cfg.Hkc) try
+        lock (bus)
+            return cfg.Direct && cfg.Other is > 0 and <= 255 && cfg.Other != cfg.Local && cfg.Local > 0 &&
+                Vcp(cfg.Key) == cfg.Local && Vcp(cfg.Key, cfg.Other) == cfg.Other;
+    }
+
+    public static uint Bind(Snapshot view)
+    {
+        if (view.External < 0) return 0;
+        try { lock (bus) return Nvidia.Output(view.Name(view.External, true)); }
+        catch (Exception) { return 0; } // No NVIDIA driver, or unsupported driver version.
+    }
+
+    public static int Read(Config cfg, Recovery hidden = null)
+    {
+        lock (bus)
+        {
+            var view = Snapshot.Read();
+            if (hidden == null ? !view.Matches(cfg.Key) :
+                !view.Holding(hidden.Keep) || !Snapshot.Available(cfg.Key)) return -1;
+
+            uint bit = hidden?.Output ?? Bind(view);
+            if (bit != 0)
             {
-                string text = Nvidia.Poll();
-                var parts = text.Split(" ");
-                if (parts.Length == 2 && parts[0].EndsWith(":read=0"))
+                try
                 {
-                    byte[] b = Convert.FromHexString(parts[1].Replace("-", ""));
-                    return Input.Decode(b);
+                    if (Nvidia.Poll(bit) is int value) return value;
                 }
+                catch (Exception) { /* Fall through to the active desktop only. */ }
             }
-            catch (Exception) { }
-        return Vcp(cfg.Key);
+            return hidden == null ? Vcp(cfg.Key) : -1;
+        }
     }
 }
