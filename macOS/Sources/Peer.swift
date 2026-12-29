@@ -8,7 +8,41 @@ final class Peer:ObservableObject {
     var child:Process?, input:FileHandle?
     @Published var info="局域网联动  ·  未配对"
     @Published var code=""
-    @Published var session=""
+    @Published var session="" {
+        didSet {
+            sample=ReadinessSample(received:now)
+            remote = .checking
+            sentState=""
+        }
+    }
+    private var now:TimeInterval {ProcessInfo.processInfo.systemUptime}
+    private var sample=ReadinessSample(received:0)
+    private var sentState=""
+    private var sentAt=0.0
+    @Published private(set) var remote:Readiness = .checking
+    @Published private(set) var localState:Readiness = .checking
+    @Published var lastFailure=""
+    private func readiness() -> Readiness {
+        if c.busy || active || recovering || c.quitting {return .busy}
+        if !c.blocks.isEmpty || !unlocked() {return .locked}
+        guard let plan=c.plan else {return .bind}
+        if !plan.computer || c.physicalMode {return .disabled}
+        if c.rescue != nil {return retained ? .ready:.extend}
+        if c.hold != nil {return c.outputReady ? .ready:.extend}
+        return c.canUseLink ? .ready:.extend
+    }
+    func updateReadiness() {
+        guard !session.isEmpty else {return}
+        let value=sample.current(at:now)
+        if remote != value {remote=value}
+        let state=readiness()
+        if localState != state {localState=state}
+        if sentState != state.rawValue || now-sentAt >= 1 {
+            sentState=state.rawValue
+            sentAt=now
+            send("status "+session+" "+sentState)
+        }
+    }
     @Published var tx=""
     @Published var confirm=false
     @Published var notice=""
@@ -50,7 +84,7 @@ final class Peer:ObservableObject {
     }
     func hotkey(){
         if let key {UnregisterEventHotKey(key); self.key=nil}
-        guard defaults.bool(forKey:"shortcut") else {return}
+        guard c.plan?.shortcut == true, c.plan?.computer == true, !c.physicalMode else {return}
         if RegisterEventHotKey(UInt32(kVK_ANSI_S),UInt32(controlKey|optionKey),
             EventHotKeyID(signature:0x44504c54,id:1),GetApplicationEventTarget(),0,&key) != noErr {
             info="快捷键已被占用"
@@ -83,6 +117,7 @@ final class Peer:ObservableObject {
         do {try input?.write(contentsOf:Data((s+"\n").utf8))} catch {stop()}
     }
     func stop(){
+        lastFailure=""
         let old=child;child=nil
         try? input?.close(); input=nil
         if let old,old.isRunning {old.terminate();old.waitUntilExit()}
@@ -98,9 +133,14 @@ final class Peer:ObservableObject {
         }
     }
     func request(_ local:Bool){
+        guard !c.physicalMode else {feedback("请使用显示器的信号源按键");return}
         guard !pending,!active else {return}
+        guard c.canUseLink else {feedback("请先绑定共享屏并确认扩展显示");return}
         guard !session.isEmpty else {feedback("对端离线，请检查连接");return}
         guard !c.busy,!recovering,unlocked(),c.blocks.isEmpty else {feedback("请等待本机解锁或完成当前操作");return}
+        updateReadiness()
+        guard remote.permitsRequest,localState == .ready,!session.isEmpty else {feedback(remote.message);return}
+        lastFailure=""
         pending=true
         feedback("请求已发出，等待响应")
         let id=noticeID
@@ -116,7 +156,8 @@ final class Peer:ObservableObject {
         if pending {pending=false;feedback("请求中断，请检查两端连接")}
         guard active else {return}
         if step=="prepare" {
-            feedback(accepted ? "对端未就绪，请查绑定和扩展模式" : "本机未就绪，请查保留屏和绑定")
+            lastFailure=accepted ? "上次未完成，请在对端绑定共享屏并开启扩展":"上次未完成，请检查本机绑定和保留屏"
+            feedback(lastFailure)
         } else if step=="release" {
             feedback("输出切换中断，请检查保留屏")
         } else {
@@ -209,17 +250,23 @@ final class Peer:ObservableObject {
         let a=line.split(separator:" ").map(String.init)
         guard let phase=a.first else {return}
         switch phase {
+        case "status" where a.count==3:
+            guard !session.isEmpty,a[1]==session,let state=Readiness(rawValue:a[2]) else {return}
+            sample=ReadinessSample(state:state,received:now)
+            if remote != state {remote=state}
+            if state == .ready && !lastFailure.isEmpty && !active {lastFailure="";feedback("")}
+            return
         case "searching":code="";info="请在另一台电脑也开始配对";return
         case "offline","unpaired":if !session.isEmpty {record("联动离线")};session="";code="";abort();info="对端离线  ·  本机功能可用";return
         case "code" where a.count==3: code=a[1];info="请核对两台设备  ·  "+code;reveal?();return
-        case "online" where a.count==3: record("联动在线 "+a[1]);code="";session=a[2];info=(a[1]=="windows" ? "Windows":"Mac")+"  ·  已连接";return
+        case "online" where a.count==3: record("联动在线 "+a[1]);code="";session=a[2];updateReadiness();info=(a[1]=="windows" ? "Windows":"Mac")+"  ·  已连接";return
         default:break
         }
         guard a.count==3 else {return}
         let id=a[1]
         if phase=="prepare" {
             pending=false
-            guard !active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {
+            guard c.canUseLink,!active,!recovering,!c.busy,!c.quitting,unlocked(),c.blocks.isEmpty,!targetUUID.isEmpty else {
                 feedback(targetUUID.isEmpty ? "请先绑定共享屏":"本机暂未就绪，请稍后重试")
                 record("联动拒绝 prepare busy=\(c.busy) bound=\(!targetUUID.isEmpty)")
                 send("fail "+id);return
@@ -244,7 +291,7 @@ final class Peer:ObservableObject {
             guard unlocked(),c.blocks.isEmpty,!c.busy else {reply(phase,false);return}
             if target {reply(phase,targetReady);return}
             if c.rescue != nil {reply(phase,retained);return}
-            if defaults.bool(forKey:"direct"),let n=c.calibration.other,let port=UInt8(exactly:n) {
+            if c.plan?.direct == true,let n=c.calibration.other,let port=UInt8(exactly:n) {
                 let calibration=c.calibration
                 c.busy=true
                 c.worker.async {
@@ -263,9 +310,9 @@ final class Peer:ObservableObject {
                 c.status="正在等待共享屏切回 Mac"
                 verify(id)
             }
-            else {reply(phase,retained || (!released && defaults.bool(forKey:"direct") && Topology().extended))}
+            else {reply(phase,retained || (!released && c.plan?.direct == true && Topology().extended))}
         case "commit":
-            tx="";confirm=false;released=false;c.reset(8)
+            lastFailure="";tx="";confirm=false;released=false;c.reset(8)
             c.status=target ? "已切到本机":"已切到对端"
             feedback(c.status,seconds:7)
             if target {c.mustSeeMac=false}
@@ -284,13 +331,16 @@ struct LinkBar:View {
     @ObservedObject var peer:Peer
     @ObservedObject var c:Controller
     var body:some View {
+        let blocked=peer.active || peer.pending || c.busy || !c.canUseLink || peer.localState != .ready || !peer.remote.permitsRequest
         VStack(spacing:9){
             HStack {
                 Image(systemName:"desktopcomputer")
                 Text(peer.notice.isEmpty || !peer.code.isEmpty ? peer.info:peer.notice)
                     .lineLimit(1).minimumScaleFactor(0.85).monospacedDigit()
                 Spacer()
-                Button("设置"){peer.setup()}.disabled(c.busy || c.rescue != nil || c.hold != nil || peer.active)
+                if !peer.session.isEmpty {
+                    Text(peer.localState == .ready ? "本机已就绪":(peer.active ? "切换中":"等待绑定或扩展")).font(.caption).foregroundStyle(.secondary)
+                }
                 if peer.child != nil {Button("解除配对"){peer.forget()}.disabled(peer.active)}
             }
             HStack {
@@ -299,14 +349,22 @@ struct LinkBar:View {
                         if peer.code.isEmpty {peer.start(true)}
                         else {peer.send("accept "+peer.code);peer.code="";peer.info="等待对端确认"}
                     }.disabled(peer.code.isEmpty && peer.child != nil)
-                } else {
+                    if peer.child != nil && peer.code.isEmpty {
+                        Text("等待对端上线").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if c.plan != nil {
                     Button(peer.confirm ? "已看到本机画面":"切到本机"){
                         if peer.confirm {peer.manualConfirm()}
                         else {peer.request(true)}
-                    }.disabled(!peer.confirm && (peer.active || peer.pending || c.busy))
-                    Button("切到对端"){peer.request(false)}.disabled(peer.active || peer.pending || c.busy)
+                    }.disabled(!peer.confirm && blocked)
+                    Button("切到对端"){peer.request(false)}.disabled(blocked)
                 }
             }.buttonStyle(Face(fill:Color(hex:0x007C69),title:.white))
+            if !peer.session.isEmpty && c.plan != nil {
+                Text(peer.active ? "正在与对端确认切换" :
+                        (peer.lastFailure.isEmpty || peer.remote != .legacy ? peer.remote.message : peer.lastFailure+"，可重试"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }.padding(.horizontal,22).padding(.top,14)
     }
 }

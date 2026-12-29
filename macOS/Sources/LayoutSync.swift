@@ -2,7 +2,7 @@ import Foundation
 
 extension Controller {
     var syncEnabled: Bool {
-        options.oinkEnabled && !options.paused && !peer.active && !Workstation.mac.rawValue.isEmpty && !Workstation.windows.rawValue.isEmpty
+        options.oinkEnabled && !options.paused && !peer.active && plan?.layoutsReady == true && !physicalMode
     }
 
     func observeInput(_ signal: Signal) {
@@ -21,11 +21,13 @@ extension Controller {
 
     func scheduleOink(_ target: Workstation, delay: Double) {
         guard syncEnabled, !quitting, oinkPending != target, oinkDone != target else {return}
+        guard let plan else {return}
+        let name = target == .mac ? plan.mac:plan.pc
         oinkDone = nil
         oinkPending = target
         oinkGeneration += 1
         let ticket = oinkGeneration
-        oinkStatus = "正在确认" + target.rawValue
+        oinkStatus = "正在确认" + name
         func valid() -> Bool {
             guard ticket == self.oinkGeneration, self.syncEnabled, !self.busy, !self.quitting,
                   self.blocks.isEmpty, unlocked() else {return false}
@@ -43,7 +45,7 @@ extension Controller {
             oinkQueue.async { [self] in
                 let result: Result<String, OinkError>
                 do {
-                    let text = try OinkClient().apply(target) { DispatchQueue.main.sync {valid()} }
+                    let text = try OinkClient().apply(.named(name)) { DispatchQueue.main.sync {valid()} }
                     result = .success(text)
                 } catch {result = .failure(error as? OinkError ?? .unavailable)}
                 DispatchQueue.main.async { [self] in
@@ -52,8 +54,8 @@ extension Controller {
                     switch result {
                     case .success(let message):
                         oinkDone = target
-                        oinkStatus = target.rawValue
-                        record("Oink \(message) \(target.rawValue)")
+                        oinkStatus = name
+                        record("Oink \(message) \(name)")
                         let verified = pair?.correct ?? keep.map { Topology().retained($0) } ?? false
                         if !verified {
                             oinkStatus = "请检查系统排列"
@@ -61,7 +63,7 @@ extension Controller {
                         }
                     case .failure(let error):
                         oinkStatus = error.rawValue
-                        record("Oink \(target.rawValue) \(error.rawValue)")
+                        record("Oink \(name) \(error.rawValue)")
                         if error == .unavailable || error == .busy {
                             // Retry a read-only readiness check at most once every 30 s.
                             oinkDone = target

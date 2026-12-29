@@ -18,7 +18,11 @@ final class DDC {
     let read = symbol("IOAVServiceReadI2C", Transfer.self)
     let write = symbol("IOAVServiceWriteI2C", Transfer.self)
     private var verified:String?
-    func poll(setInput:UInt8?=nil) -> Sample {
+    func poll(setInput:UInt8?=nil, preview:DisplayPair?=nil) -> Sample {
+        let binding=runtimeDevice
+        let target=preview?.shared ?? (binding["shared"] as? String ?? "")
+        let expectedVendor=preview?.vendor ?? (binding["vendor"] as? Int ?? 0)
+        let expectedModel=preview?.model ?? (binding["model"] as? Int ?? 0)
         var info = "DDC"
         func fail(_ msg:String) -> Sample { Sample(service:info+" "+msg,bytes:[]) }
         guard let open, let read, let write else { return fail("API unavailable") }
@@ -38,19 +42,19 @@ final class DDC {
         guard IORegistryEntryGetRegistryEntryID(proxy,&id)==0, id != 0 else { return fail("no ID") }
         info += String(format:" service=0x%llx",id)
         guard let av=open(nil,proxy)?.takeRetainedValue() else { return fail("open error") }
-        let key=targetUUID+"-"+String(id)
-        guard !targetUUID.isEmpty else {return fail("unbound")}
+        let key=target+"-"+String(id)
+        guard !target.isEmpty else {return fail("unbound")}
         if verified != key || setInput != nil {
             var e = [UInt8](repeating:0,count:128)
             let rc=read(av,0x50,0,&e,128)
             let vendor=Int(e[8])*256+Int(e[9]), product=Int(e[11])*256+Int(e[10])
             guard rc==0, e.prefix(8).elementsEqual([0,255,255,255,255,255,255,0]),
-                  e.reduce(UInt8(0),&+)==0, vendor==defaults.integer(forKey:"vendor"),
-                  product==defaults.integer(forKey:"model") else {return fail("unverified")}
+                  e.reduce(UInt8(0),&+)==0, vendor==expectedVendor,
+                  product==expectedModel else {return fail("unverified")}
             verified=key
         }
         if let n=setInput {
-            guard n>0, defaults.bool(forKey:"direct"), Int(n)==defaults.integer(forKey:"other"),
+            guard preview==nil, targetUUID==target, n>0, binding["direct"] as? Bool == true, Int(n)==binding["other"] as? Int,
                   Topology().extended, unlocked() else {return fail("invalid")}
             var b:[UInt8]=[0x84,3,0x60,0,n]
             b.append(b.reduce(UInt8(0x6e ^ 0x51),^))

@@ -1,76 +1,167 @@
 import AppKit
-extension Peer {
-    func setup(){
-        let t=Topology()
-        guard !active,c.rescue==nil,c.hold==nil,!c.busy else {return}
-        guard t.online.count==2,Set(t.online)==Set(t.active),
-              t.online.allSatisfy({CGDisplayIsInMirrorSet($0)==0 && !helper($0)}),
-              let d=t.active.first(where:{CGDisplayIsBuiltin($0)==0 && !sidecar($0)}),
-              let k=t.active.first(where:{$0 != d}),sidecar(k) || CGDisplayIsBuiltin(k) != 0,
-              !uuid(d).isEmpty,!uuid(k).isEmpty,uuid(d) != uuid(k) else {
-            c.status="请连接一块外屏，并用内屏或随航扩展显示";return
+
+let planFile = support.appendingPathComponent("plans.json")
+
+extension Controller {
+    var planLocked: Bool {
+        busy || rescue != nil || hold != nil || peer.active || peer.pending || peer.recovering || quitting
+    }
+    var canUseLink:Bool {
+        plan?.computer == true && !physicalMode && (rescue != nil || hold != nil || Topology().extended)
+    }
+    @discardableResult func persist(_ next:PlanCatalog) -> Bool {
+        guard !storageLocked else {return false}
+        do {
+            try next.write(planFile)
+            catalog=next
+            planError=""
+            return true
+        } catch {
+            planError="方案未保存，请检查磁盘空间和文件权限。"
+            record("方案写入失败 \(error)")
+            return false
         }
-        let name=NSScreen.screens.first{($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value==d}?.localizedName ?? "外接显示器"
-        let same=targetUUID==uuid(d)
-        let alert=NSAlert()
-        alert.messageText="共享屏  ·  "+name
-        alert.informativeText="保留"+(sidecar(k) ? "随航 iPad":"内建屏幕")+"。请先让共享屏显示 Mac。输入值为十进制，留空时可手动确认画面。"
-        let box=NSView(frame:NSRect(x:0,y:0,width:340,height:288))
-        func text(_ title:String,_ at:Int,_ key:String)->NSTextField{
-            let label=NSTextField(labelWithString:title);label.frame=NSRect(x:0,y:at,width:130,height:24)
-            let value=defaults.string(forKey:key) ?? ""
-            let f=NSTextField(string:same && value != "0" ? value:"")
-            f.frame=NSRect(x:136,y:at,width:200,height:25);box.addSubview(label);box.addSubview(f);return f
+    }
+
+    func storePhysicalOptions() {
+        guard var p=plan, p.physical else {return}
+        if p.pair.ipad {p.protect=physical.protect; p.continuous=physical.continuous}
+        p.settings.oinkEnabled=physical.sync
+        var book=catalog
+        book.save(p,use:false)
+        if !persist(book) {physical.configurePlan(plan)}
+    }
+
+    // Count only physical and retained screens. Our own HiDPI mirror appears
+    // as a third display and can temporarily own the main display ID.
+    func refreshDevices(_ t:Topology, force:Bool=false) {
+        guard force || !t.online.isEmpty else {return}
+        let signature=t.description + " own=\(companionID())"
+        guard force || previousInventory != signature else {return}
+        previousInventory=signature
+        let units=t.online.filter {
+            $0 != companionID() && !(CGDisplayVendorNumber($0)==0x756e6b6e && CGDisplayModelNumber($0)==0x76697274)
         }
-        func toggle(_ title:String,_ at:Int,_ key:String)->NSButton {
-            let b=NSButton(checkboxWithTitle:title,target:nil,action:nil)
-            b.state=same && defaults.bool(forKey:key) ? .on:.off
-            b.frame=NSRect(x:0,y:at,width:340,height:25);box.addSubview(b);return b
+        let keepers=units.filter{sidecar($0) || CGDisplayIsBuiltin($0) != 0}
+        let monitors=units.filter{!keepers.contains($0)}
+        let d=monitors.first, k=keepers.first
+        let incompatible=units.contains { id in
+            CGDisplayIsInMirrorSet(id) != 0 && !(companionID() != 0 &&
+                (CGDisplayMirrorsDisplay(id)==companionID() || CGDisplayMirrorsDisplay(companionID())==id))
         }
-        let local=text("本机输入值",252,"local"),other=text("对端输入值",216,"other")
-        let preset=toggle("HKC G25H4 专用空帧判定",180,"hkc")
-        preset.isEnabled=CGDisplayVendorNumber(d)==0x2163 && CGDisplayModelNumber(d)==0x2521
-        let direct=toggle("尝试直接切换输入源（实验性 DDC 写入）",148,"direct")
-        let shortcut=toggle("启用全局快捷键  ⌃ ⌥ S",116,"shortcut")
-        let mac=text("Oink 本机布局",68,"macProfile"),pc=text("Oink 对端布局",32,"pcProfile")
-        alert.accessoryView=box
-        alert.addButton(withTitle:"保存")
-        alert.addButton(withTitle:"保存并识别本机输入")
-        alert.addButton(withTitle:"取消")
-        c.busy=true;c.reset(2)
-        let result=alert.runModal();c.busy=false
-        guard result == .alertFirstButtonReturn || result == .alertSecondButtonReturn,Topology().description==t.description else {return}
-        guard let a=UInt8(local.stringValue.isEmpty ? "0":local.stringValue),let b=UInt8(other.stringValue.isEmpty ? "0":other.stringValue),
-            a==0 || a != b,direct.state != .on || (a>0 && b>0 && result == .alertFirstButtonReturn),
-            mac.stringValue.isEmpty || mac.stringValue != pc.stringValue else {c.status="输入值或布局名无效，请重新设置";return}
-        if !same {c.options.automatic=false}
-        defaults.set(uuid(d),forKey:"shared");defaults.set(uuid(k),forKey:"keep")
-        defaults.set(name+"  ·  保留"+(sidecar(k) ? " iPad":"内建屏幕"),forKey:"displayName")
-        defaults.set(Int(CGDisplayVendorNumber(d)),forKey:"vendor")
-        defaults.set(Int(CGDisplayModelNumber(d)),forKey:"model")
-        defaults.set(preset.isEnabled && preset.state == .on,forKey:"hkc")
-        defaults.set(direct.state == .on,forKey:"direct")
-        defaults.set(shortcut.state == .on,forKey:"shortcut")
-        defaults.set(mac.stringValue,forKey:"macProfile");defaults.set(pc.stringValue,forKey:"pcProfile")
-        defaults.set(Int(a),forKey:"local");defaults.set(Int(b),forKey:"other")
+        inventory=DisplayInventory(shared:d.map(uuid),keep:k.map(uuid),
+                                   ambiguous:incompatible || keepers.count>1 || monitors.count>1)
+        currentPair=nil
+        if inventory.ambiguous {
+            deviceHint=incompatible ? "请先将共享屏与保留屏设为扩展显示。" : "请仅连接一块外屏和一块保留屏，再设置方案。"
+        } else if let d,let k {
+            let name=NSScreen.screens.first{($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value==d}?.localizedName
+                ?? catalog.plans.first{$0.pair.shared==uuid(d)}?.pair.display ?? "外接显示器"
+            let pair=DisplayPair(shared:uuid(d),keep:uuid(k),display:name,ipad:sidecar(k),
+                                 vendor:Int(CGDisplayVendorNumber(d)),model:Int(CGDisplayModelNumber(d)))
+            if pair.valid {currentPair=pair}
+            deviceHint="发现 \(name) · 保留\(pair.keeper)"
+        } else if d != nil {
+            deviceHint="请连接 iPad 随航或打开内建屏幕，使用扩展显示。"
+        } else {
+            deviceHint="未识别共享屏。若显示器正在显示 Windows，请先切到 Mac。"
+        }
+        if let pair=currentPair, catalog.isStopped(pair) {
+            deviceHint="这组屏幕已停止管理。在「管理方案」中选择一份方案即可恢复。"
+        }
+        let match=catalog.match(inventory,continuing:selectedID)
+        if force || match?.id != selectedID {activate(match)}
+    }
+
+    private func activate(_ p:DisplayPlan?) {
+        let previousID=selectedID
+        if physicalMode || p?.physical==true {physical.configurePlan(p?.physical==true ? p:nil)}
+        switching=true
+        selectedID=p?.id
+        physicalMode=p?.physical==true
+        options=p?.settings ?? Settings()
+        switching=false
+        // Rollback helpers read a single atomically replaced binding.
+        if let p,!p.physical {
+            let identity=currentPair.flatMap{p.pair.matches($0) ? $0:nil} ?? p.pair
+            let info:[String:Any]=["shared":identity.shared,"keep":identity.keep,"vendor":identity.vendor,
+                                   "model":identity.model,"direct":p.direct,"other":p.other]
+            defaults.set(info,forKey:"activeDevice")
+        } else {defaults.removeObject(forKey:"activeDevice")}
         defaults.synchronize()
-        c.oinkDone=nil;hotkey();c.reset(2)
-        if result == .alertSecondButtonReturn {
-            c.busy=true;c.status="正在识别本机输入"
-            c.worker.async {
-                let first=Frame(self.c.ddc.poll().bytes)
-                Thread.sleep(forTimeInterval:0.4)
-                let second=Frame(self.c.ddc.poll().bytes)
-                DispatchQueue.main.async {
-                    self.c.busy=false
-                    let note=NSAlert()
-                    if case .input(let n)=first,n>0,n<256,n != UInt16(b),first==second,Topology().extended {
-                        defaults.set(Int(n),forKey:"local")
-                        note.messageText="已识别 Mac 输入值 "+String(n)
-                    }else {note.messageText="未能确认输入值，保留原设置";note.informativeText="检查 DDC/CI 开关，或在切换时手动确认画面。"}
-                    note.runModal()
-                }
-            }
+        if var info=p,let pair=currentPair,pair.matches(info.pair),info.pair != pair {
+            info.pair=pair
+            var book=catalog
+            book.save(info,use:false)
+            persist(book)
         }
+        if let id=p?.id, catalog.last != id {
+            var book=catalog
+            book.last=id
+            persist(book)
+        }
+        if previousID != p?.id {record("显示器方案 \(p?.method ?? "未识别")")}
+        if peer.c != nil {peer.hotkey()}
+        fault=""; mustSeeMac=false; oinkDone=nil; oinkStatus="等待信号确认"
+        status="正在检查显示器"
+        reset(3)
+    }
+
+    func savePlan(_ draft:DisplayPlan, use:Bool) -> String? {
+        // Editing a disconnected plan never changes the live binding or its rollback helper.
+        if !use, draft.id != selectedID, let existing=catalog.plan(draft.id) {
+            guard existing.pair.matches(draft.pair) else {return "要使用新屏幕，请复制为新方案。"}
+            if let problem=draft.validation(in:catalog.plans) {return problem}
+            var next=catalog
+            next.save(draft,use:false)
+            return persist(next) ? nil:planError
+        }
+        guard !planLocked else {return "请等待切换完成，或先恢复扩展显示。"}
+        let topology=Topology()
+        guard !topology.online.isEmpty && unlocked() else {return "请等待桌面恢复后再保存。"}
+        refreshDevices(topology)
+        if let problem=draft.validation(in:catalog.plans) {return problem}
+        let existing=catalog.plan(draft.id)
+        var draft=draft
+        let present=currentPair?.matches(draft.pair)==true
+        if let pair=currentPair, present { draft.pair=pair }
+        if existing == nil && !present {return "接线已改变，请重新确认共享屏和保留屏。"}
+        if use && !present {return "请接入方案对应的两块屏幕后再启用。"}
+        if let existing, !existing.pair.matches(draft.pair) {return "要使用新屏幕，请复制为新方案。"}
+        let updatingActive=selectedID==draft.id
+        if updatingActive && !present, let existing,
+           existing.physical != draft.physical || existing.continuous != draft.continuous ||
+           existing.protect != draft.protect || existing.width != draft.width || existing.height != draft.height {
+            return "请先切回 Mac，再更改当前方案的显示方式。"
+        }
+        var next=catalog
+        next.save(draft,use:use)
+        guard persist(next) else {return planError}
+        if use || updatingActive {activate(draft)}
+        return nil
+    }
+
+    func removePlan(_ p:DisplayPlan, current:Bool, successor:DisplayPlan?, stop:Bool) -> String? {
+        guard !planLocked else {return "请先结束当前切换。"}
+        let t=Topology()
+        guard !t.online.isEmpty, unlocked() else {return "请等待桌面恢复。"}
+        refreshDevices(t)
+        guard catalog.plan(p.id)==p, (selectedID==p.id)==current,
+              !current || catalog.successor(of:p.id)==successor else {
+            return "方案或接线已改变，请重新确认删除。"
+        }
+        if current && currentPair?.matches(p.pair) != true {return "请先切回 Mac，再删除正在使用的方案。"}
+        var next=catalog
+        next.remove(p.id)
+        if current && stop {next.stop(p.pair)}
+        if current && !stop, let successor {next.prefer(successor.id)}
+        guard persist(next) else {return planError}
+        if current {refreshDevices(t,force:true)}
+        return nil
+    }
+
+    func openPlans(_ edit:UUID?=nil, create:Bool=false, intent:PlanIntent = .edit) {
+        if manager==nil {manager=PlanWindow(controller:self)}
+        manager?.present(edit:edit,create:create,intent:intent)
     }
 }

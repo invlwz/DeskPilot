@@ -2,9 +2,12 @@ import AppKit
 
 typealias ID = CGDirectDisplayID
 let defaults=UserDefaults.standard
-var targetUUID:String { defaults.string(forKey:"shared") ?? "" }
+// Shared only with the verify and rollback helpers. Never repurpose the
+// user's original binding while migrating or changing plans.
+var runtimeDevice:[String:Any] { defaults.dictionary(forKey:"activeDevice") ?? [:] }
+var targetUUID:String { runtimeDevice["shared"] as? String ?? "" }
 func isKeep(_ i:ID)->Bool {
-    guard let key=defaults.string(forKey:"keep"), !key.isEmpty, key != targetUUID else {return false}
+    guard let key=runtimeDevice["keep"] as? String, !key.isEmpty, key != targetUUID else {return false}
     return uuid(i)==key
 }
 func uuid(_ i:ID)->String {

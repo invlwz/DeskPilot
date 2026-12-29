@@ -44,6 +44,31 @@ class Pilot : Form
     DateTime next, deadline;
     Process link;
     string tx = "", role = "", code = "", session = "";
+    readonly Readiness readiness = new();
+    string lastState = "", remoteName = "对端";
+    long sentAt;
+    string LocalState(Snapshot v)
+    {
+        if (busy || closing || tx != "" || rollback) return "busy";
+        if (!Unlocked()) return "locked";
+        if (string.IsNullOrEmpty(cfg.Key)) return "bind";
+        bool available = guard == null ? v.Matches(cfg.Key) : guard.Alive && v.Holding(guard.Keep);
+        return available ? "ready" : "extend";
+    }
+    bool RefreshPeer(Snapshot v)
+    {
+        if (session == "") return false;
+        string local = LocalState(v);
+        long now = Environment.TickCount64;
+        if (lastState != local || now - sentAt >= 1000)
+        {
+            lastState = local; sentAt = now;
+            Send("status " + session + " " + local);
+            if (session == "") return false;
+        }
+        peer.Text = remoteName + " 已连接 · 本机" + Readiness.Label(local) + " · 对端" + Readiness.Label(readiness.At(now));
+        return local == "ready" && readiness.Allows(now);
+    }
     NotifyIcon tray = new();
     System.Windows.Forms.Timer clock = new() { Interval = 400 };
     Label status, peer, monitor, shortcutHint;
@@ -254,6 +279,7 @@ class Pilot : Form
     {
         var v = Snapshot.Read();
         bool idle = !busy && tx == "" && !closing;
+        bool canRequest = RefreshPeer(v);
         // A stuck mode change must also let the independent watchdog expire.
         if (guard != null && !busy)
         {
@@ -285,7 +311,9 @@ class Pilot : Form
         pause.Text = paused ? "继续检测" : "暂停检测";
         pause.Enabled = idle && cfg.Auto;
         take.Text = waiting ? "已看到本机画面" : "切到本机";
-        take.Enabled = waiting || idle; give.Enabled = auto.Enabled = resume.Enabled = idle;
+        take.Enabled = waiting || (idle && canRequest);
+        give.Enabled = idle && canRequest;
+        auto.Enabled = resume.Enabled = idle;
         settings.Enabled = idle && guard == null;
         hide.Enabled = idle && guard == null && v.Matches(cfg.Key);
         show.Enabled = idle && guard != null;
@@ -421,7 +449,7 @@ class Pilot : Form
     void Request(bool local)
     {
         if (session == "") { if (code == "") peer.Text = "对端离线  ·  本机功能可用"; return; }
-        if (tx == "" && !busy && Unlocked()) Send((local ? "take " : "give ") + session);
+        if (tx == "" && !busy && Unlocked() && RefreshPeer(Snapshot.Read())) Send((local ? "take " : "give ") + session);
     }
     void Confirm()
     {
@@ -445,7 +473,13 @@ class Pilot : Form
         switch (phase)
         {
             case "code" when a.Length == 3: code = a[1]; peer.Text = "核对两台设备  ·  " + code; pair.Text = "两边一致，确认"; ActivatePanel(); return;
-            case "online" when a.Length == 3: code = ""; session = a[2]; peer.Text = (a[1] == "darwin" ? "Mac" : "Windows") + "  ·  已连接"; return;
+            case "online" when a.Length == 3:
+                code = ""; session = a[2]; lastState = "";
+                remoteName = a[1] == "darwin" ? "Mac" : "Windows";
+                readiness.Reset(Environment.TickCount64);
+                RefreshPeer(Snapshot.Read()); return;
+            case "status":
+                readiness.Receive(a, session, Environment.TickCount64); return;
             case "searching": code = ""; pair.Text = "正在搜索"; peer.Text = "请在另一台设备开始配对"; return;
             case "offline": case "unpaired": session = code = ""; Abort(); peer.Text = "对端离线  ·  本机功能可用"; return;
         }

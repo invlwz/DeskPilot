@@ -26,6 +26,7 @@ import (
 
 const service = "_deskpilot._tcp"
 const version = "deskpilot/1"
+const statusVersion = "deskpilot/2"
 
 func fingerprint(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 func identity(dir string) (tls.Certificate, error) {
@@ -59,9 +60,9 @@ func secure(conn net.Conn, cert tls.Certificate, dial bool, expected string) (*t
 	// There is no public CA for these local identities. Pin the peer SPKI
 	// independently on BOTH roles. An unpinned connection is pairing-only.
 	id := ""
-	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{version}, ClientAuth: tls.RequireAnyClientCert, InsecureSkipVerify: true,
+	config := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{statusVersion, version}, ClientAuth: tls.RequireAnyClientCert, InsecureSkipVerify: true,
 		VerifyConnection: func(s tls.ConnectionState) error {
-			if len(s.PeerCertificates) != 1 || s.NegotiatedProtocol != version {
+			if len(s.PeerCertificates) != 1 || (s.NegotiatedProtocol != version && s.NegotiatedProtocol != statusVersion) {
 				return fmt.Errorf("protocol")
 			}
 			id = fingerprint(s.PeerCertificates[0].RawSubjectPublicKeyInfo)

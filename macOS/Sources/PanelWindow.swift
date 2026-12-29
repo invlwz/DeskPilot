@@ -12,6 +12,7 @@ final class PanelWindow: NSObject, NSPopoverDelegate {
     private var anchorX: CGFloat = 0
     private var display: NSNumber?
     private var loginChange: AnyCancellable?
+    private var panelChange: AnyCancellable?
     var isVisible: Bool { popover.isShown }
     var frame: NSRect { host.view.window?.frame ?? .zero }
     var animates: Bool { popover.animates }
@@ -34,7 +35,11 @@ final class PanelWindow: NSObject, NSPopoverDelegate {
         popover.behavior = .transient
         popover.delegate = self
         popover.contentViewController = host
-        loginChange = controller.$loginNote.removeDuplicates().dropFirst()
+        panelChange = Publishers.CombineLatest3(controller.peer.$session.map{!$0.isEmpty}.removeDuplicates(),
+            controller.$currentPair.removeDuplicates(),controller.$catalog.removeDuplicates()).dropFirst()
+            .debounce(for:.milliseconds(40),scheduler:DispatchQueue.main).sink { [weak self] _ in self?.reposition() }
+        loginChange = Publishers.CombineLatest3(controller.$loginNote.removeDuplicates(),
+            controller.$selectedID.removeDuplicates(),controller.$planError.removeDuplicates()).dropFirst()
             .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reposition() }
     }
 

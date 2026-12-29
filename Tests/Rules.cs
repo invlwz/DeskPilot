@@ -45,3 +45,16 @@ foreach (int limit in new[] { 1, 3, 6, 8, 24 })
         throw new Exception("two uninterrupted local readings required");
 }
 Console.WriteLine("PASS output binding, null frames, custom thresholds and recovery");
+var remote = new Readiness();
+remote.Reset(0);
+if (remote.Allows(0)) throw new Exception("unknown state");
+foreach (var state in new[] { "bind", "busy", "locked", "disabled", "extend", "ready", "legacy" }) {
+    remote.Receive(["status", "a", state], "a", 250);
+    if (remote.At(260) != state || remote.Allows(260) != (state is "ready" or "legacy")) throw new Exception(state);
+}
+remote.Reset(500);
+remote.Receive(["status","a","ready"],"b",510);
+if (remote.Allows(520)) throw new Exception("stale session");
+remote.Receive(["status","b","ready"],"b",550);
+if (remote.Allows(4551)) throw new Exception("expired");
+Console.WriteLine("PASS Windows readiness and session expiry");

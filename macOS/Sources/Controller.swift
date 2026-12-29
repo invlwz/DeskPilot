@@ -13,24 +13,15 @@ func record(_ message:String) {
     }
     append(message,to:logURL)
 }
-struct Settings:Codable {
-    var automatic=false
-    var resume=true
-    var interval=2
-    var threshold=3
-    var paused=false
-    // Optional for settings written by versions before Oink integration.
-    var syncOink: Bool?
-    var oinkEnabled: Bool {
-        get { syncOink ?? false }
-        set { syncOink = newValue }
-    }
-}
 final class Controller:ObservableObject {
     @Published var options:Settings {
         didSet {
-            do {try JSONEncoder().encode(options).write(to:prefs,options:.atomic)}
-            catch {record("设置写入失败 \(error)")}
+            if !switching, var p=plan, !p.physical, p.settings != options {
+                p.settings=options
+                var book=catalog
+                book.save(p,use:false)
+                if !persist(book) { options=oldValue }
+            }
             if oldValue.oinkEnabled != options.oinkEnabled || oldValue.automatic != options.automatic ||
                 oldValue.paused != options.paused {
                 oinkDone = nil
@@ -62,9 +53,22 @@ final class Controller:ObservableObject {
     var reading=false
     let ddc=DDC()
     let peer=Peer()
+    let physical=PhysicalSwitch()
+    @Published var catalog=PlanCatalog()
+    @Published var selectedID:UUID?
+    @Published var currentPair:DisplayPair?
+    @Published var deviceHint="正在识别显示器"
+    @Published var planError=""
+    var switching=false
+    var storageLocked=false
+    var manager:PlanWindow?
+    var previousInventory=""
+    var inventory=DisplayInventory()
+    var plan:DisplayPlan? { catalog.plan(selectedID) }
+    @Published var physicalMode=false
     var calibration:Calibration {
-        let other=UInt16(clamping:defaults.integer(forKey:"other"))
-        return Calibration(local:UInt16(clamping:defaults.integer(forKey:"local")),other:other==0 ? nil:other,nullMeansAway:defaults.bool(forKey:"hkc"))
+        let other=UInt16(clamping:plan?.other ?? 0)
+        return Calibration(local:UInt16(clamping:plan?.local ?? 0),other:other==0 ? nil:other,nullMeansAway:plan?.nullMeansAway == true)
     }
     let worker=DispatchQueue(label:"local.deskpilot.display",qos:.userInitiated)
     var timer:Timer?
@@ -76,11 +80,16 @@ final class Controller:ObservableObject {
     init(){
         var o=(try? JSONDecoder().decode(Settings.self,from:Data(contentsOf:prefs))) ?? Settings()
         o.interval=max(1,min(5,o.interval));o.threshold=max(3,min(8,o.threshold))
-        let migrate = o.syncOink == nil
-        if migrate {o.syncOink=false}
-        options=o
-        if migrate {try? JSONEncoder().encode(o).write(to:prefs,options:.atomic)}
-        record("启动 \(Topology().description) 自动=\(o.automatic)")
+        options=Settings()
+        do {catalog=try PlanCatalog.read(planFile,legacy:defaults,settings:o)}
+        catch {
+            storageLocked=true
+            planError="无法读取方案，已保留原文件。请检查日志。"
+            record("读取方案失败 \(error)")
+        }
+        physical.changed = { [weak self] in self?.storePhysicalOptions() }
+        refreshDevices(Topology(), force:true)
+        record("启动 \(Topology().description) 自动=\(options.automatic)")
         updateLogin()
         let nc=NSWorkspace.shared.notificationCenter
         func watch(_ name:Notification.Name,_ key:String,_ on:Bool,_ center:NotificationCenter){
@@ -124,6 +133,7 @@ final class Controller:ObservableObject {
         next=stable
     }
     func tick(){
+        peer.updateReadiness()
         if busy {return}
         let t=Topology()
         if t.description != previous {
@@ -132,10 +142,15 @@ final class Controller:ObservableObject {
             previous=t.description
         }
         let safe=blocks.isEmpty && unlocked()
+        if !planLocked && safe {refreshDevices(t)}
+        if physicalMode {
+            canHide=false; canShow=false
+            _=physical.observe(t,safe:safe,queue:oinkQueue)
+            return
+        }
         canHide=safe && t.extended && rescue==nil
         canShow=safe && rescue != nil
-        let hasPad=t.online.contains(where:isKeep)
-        detail=(defaults.string(forKey:"displayName") ?? "请先绑定共享屏")+(hasPad || targetUUID.isEmpty ? "" : "（保留屏未连接）")
+        detail=plan.map{"\($0.pair.display)  ·  保留\($0.pair.keeper)"} ?? deviceHint
         if let hold {observeMirror(hold,t,safe:safe);return}
         if let r=rescue {
             r.beat()
@@ -169,17 +184,17 @@ final class Controller:ObservableObject {
         }
         uncertainSince=nil
         if peer.active {return}
-        if targetUUID.isEmpty {status="请连接两块屏幕并选择「设置」";return}
+        if targetUUID.isEmpty {status=deviceHint;return}
         if !fault.isEmpty && options.paused {status=fault;return}
         if !safe {status="等待唤醒或解锁";decision.reset();return}
-        if rescue == nil && !t.extended {status=hasPad ? "等待两块屏幕扩展显示" : "等待连接保留屏";decision.reset();return}
+        if rescue == nil && !t.extended {status=t.online.contains(where:isKeep) ? "等待两块屏幕扩展显示" : "等待连接保留屏";decision.reset();return}
         let manual = role == .manualDisabled || (rescue != nil && !options.resume)
         if manual && !syncEnabled {status="仅用保留屏  ·  等待手动恢复";return}
         if !options.automatic || options.paused {
             status=rescue != nil ? "仅用保留屏  ·  等待手动恢复" : (options.paused ? "已暂停自动检测" : "扩展显示  ·  自动检测已关闭")
             return
         }
-        if calibration.local==0 {status="自动检测需要先识别本机输入值";return}
+        if plan?.canMonitor != true {status="请编辑方案，补齐输入值后再检测";return}
         if Date()<stable { status="正在等待显示器稳定";return }
         guard !reading, Date()>=next else {return}
         reading=true

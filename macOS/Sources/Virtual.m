@@ -13,7 +13,7 @@
 static id companion;
 uint32_t companionID(void) { return companion ? [companion displayID] : 0; }
 void releaseCompanion(void) { companion=nil; }
-uint32_t attachCompanion(int w,int h,int pw,int ph,double hz) {
+static uint32_t createScreen(int w,int h,int pw,int ph,double hz,BOOL main) {
     if(companion) return 0;
     @autoreleasepool {
         @try {
@@ -21,8 +21,8 @@ uint32_t attachCompanion(int w,int h,int pw,int ph,double hz) {
             id mode=[[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:w height:h refreshRate:hz];
             id settings=[NSClassFromString(@"CGVirtualDisplaySettings") new];
             if(!desc || !mode || !settings) return 0;
-            [desc setValuesForKeysWithDictionary:@{@"name":@"DeskPilot iPad", @"vendorID":@0xF0F1,
-                @"productID":@0xD501, @"serialNum":@1, @"maxPixelsWide":@(pw), @"maxPixelsHigh":@(ph)}];
+            [desc setValuesForKeysWithDictionary:@{@"name":(main ? @"DeskPilot HiDPI":@"DeskPilot iPad"), @"vendorID":@0xF0F1,
+                @"productID":(main ? @0xD502:@0xD501), @"serialNum":(main ? @2:@1), @"maxPixelsWide":@(pw), @"maxPixelsHigh":@(ph)}];
             [desc setSizeInMillimeters:CGSizeMake(pw*25.4/220,ph*25.4/220)];
             [desc setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0)];
             [settings setValue:@(pw==2*w) forKey:@"hiDPI"];
@@ -33,4 +33,11 @@ uint32_t attachCompanion(int w,int h,int pw,int ph,double hz) {
             return [screen displayID];
         } @catch(NSException *e) { releaseCompanion(); return 0; }
     }
+}
+
+uint32_t attachCompanion(int w,int h,int pw,int ph,double hz) {
+    return createScreen(w,h,pw,ph,hz,NO);
+}
+uint32_t attachHiDPI(int w,int h,double hz) {
+    return createScreen(w,h,2*w,2*h,hz,YES);
 }

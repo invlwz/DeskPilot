@@ -73,6 +73,10 @@ final class Delegate:NSObject,NSApplicationDelegate {
 @main struct Main {
     static func main() throws {
         let a=CommandLine.arguments
+        if (a.count==3 || a.count==4) && a[1]=="--fold", let v=ID(a[2]) {
+            let keep = a.count==4 ? a[3] : (defaults.string(forKey:"physicalKeep") ?? "")
+            exit(PhysicalSwitch.fold(v,keep:keep) ? 0:1)
+        }
         if a.count==4 && a[1]=="--guard" {Rescue.watch(URL(fileURLWithPath:a[2]),a[3]);return}
         if a.count==4 && a[1]=="--verify" {Layout.verify(a)}
         try fm.createDirectory(at:support,withIntermediateDirectories:true)

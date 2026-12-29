@@ -1,8 +1,10 @@
 import Foundation
 
-enum Workstation {
-    case windows, mac
-    var rawValue:String {UserDefaults.standard.string(forKey:self == .mac ? "macProfile":"pcProfile") ?? ""}
+enum Workstation: Equatable {
+    case windows, mac, named(String)
+    var rawValue:String {
+        if case .named(let name) = self { return name }
+        return UserDefaults.standard.string(forKey:self == .mac ? "macProfile":"pcProfile") ?? ""}
 }
 
 // Count source evidence independently from display ownership. Manually hiding

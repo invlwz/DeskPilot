@@ -10,9 +10,23 @@ import (
 
 // The lower fingerprint serializes requests. Both participants advance
 // independently only after both native clients have acknowledged the stage.
+// Only fixed readiness codes are shared. They report prerequisites and
+// never advance a transaction or authorize a change to display output.
+func validState(s string) bool {
+	switch s {
+	case "ready", "bind", "extend", "locked", "busy", "disabled":
+		return true
+	}
+	return false
+}
+
 var stages = []string{"prepare", "release", "verify"}
 
 func (p peer) run(input, remote <-chan string, emit func(string), key string) {
+	supported := p.c.ConnectionState().NegotiatedProtocol == statusVersion
+	if !supported {
+		emit("status " + key + " legacy")
+	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	last := time.Now()
@@ -72,6 +86,13 @@ func (p peer) run(input, remote <-chan string, emit func(string), key string) {
 			if !ok {
 				return
 			}
+			if strings.HasPrefix(line, "status ") {
+				state, ok := strings.CutPrefix(line, "status "+key+" ")
+				if supported && ok && validState(state) && !p.send("state "+state) {
+					return
+				}
+				continue
+			}
 			if line == "take "+key || line == "give "+key {
 				if !request(line == "take "+key) {
 					return
@@ -95,6 +116,14 @@ func (p peer) run(input, remote <-chan string, emit func(string), key string) {
 				return
 			}
 			last = time.Now()
+			if supported && strings.HasPrefix(line, "state ") {
+				state := strings.TrimPrefix(line, "state ")
+				if !validState(state) {
+					return
+				}
+				emit("status " + key + " " + state)
+				continue
+			}
 			if line == "ping" {
 				continue
 			}

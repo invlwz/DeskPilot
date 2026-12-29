@@ -185,3 +185,92 @@ func TestNoPictureTimeout(t *testing.T) {
 	}
 	b.read(t, "abort")
 }
+
+func TestPreflight(t *testing.T) {
+	a, b := pair(t)
+	if a.p.c.ConnectionState().NegotiatedProtocol != statusVersion {
+		t.Fatal("no status negotiation")
+	}
+	a.in <- "status stale ready"
+	a.in <- "status " + a.key + " unknown"
+	for _, s := range []string{"bind", "extend", "locked", "busy", "disabled", "ready"} {
+		a.in <- "status " + a.key + " " + s
+		got := b.read(t, "status")
+		if got[1] != b.key || got[2] != s {
+			t.Fatal(got)
+		}
+	}
+	b.in <- "take " + b.key
+	for _, phase := range stages {
+		x, y := a.read(t, phase), b.read(t, phase)
+		b.in <- "status " + b.key + " busy"
+		if got := a.read(t, "status"); got[2] != "busy" || got[1] != a.key {
+			t.Fatal(got)
+		}
+		a.in <- "ok " + x[1] + " " + phase
+		b.in <- "ok " + y[1] + " " + phase
+	}
+	a.read(t, "commit")
+	b.read(t, "commit")
+}
+
+// A v1-only peer must never receive a new message, even if the new GUI
+// keeps publishing local readiness. Exercise both TLS directions.
+func TestLegacyPreflight(t *testing.T) {
+	for _, dial := range []bool{false, true} {
+		crt, _ := identity(t.TempDir())
+		old, _ := identity(t.TempDir())
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		ch := make(chan *tls.Conn, 1)
+		go func() {
+			conn, e := l.Accept()
+			if e != nil {
+				ch <- nil
+				return
+			}
+			cfg := &tls.Config{Certificates: []tls.Certificate{old}, NextProtos: []string{version}, ClientAuth: tls.RequireAnyClientCert, InsecureSkipVerify: true}
+			tc := tls.Server(conn, cfg)
+			if !dial {
+				tc = tls.Client(conn, cfg)
+			}
+			if tc.Handshake() != nil {
+				ch <- nil
+				return
+			}
+			ch <- tc
+		}()
+		c, e := net.Dial("tcp4", l.Addr().String())
+		if e != nil {
+			t.Fatal(e)
+		}
+		tc, id, e := secure(c, crt, dial, ownID(old))
+		if e != nil {
+			t.Fatal(e)
+		}
+		prev := <-ch
+		if prev == nil || tc.ConnectionState().NegotiatedProtocol != version {
+			t.Fatal("no legacy fallback")
+		}
+		defer prev.Close()
+		defer tc.Close()
+		in, remote, out := make(chan string, 2), make(chan string), make(chan string, 2)
+		p := peer{tc, id, false}
+		go p.run(in, remote, func(msg string) { out <- msg }, "s")
+		if got := <-out; got != "status s legacy" {
+			t.Fatal(got)
+		}
+		in <- "status s ready"
+		in <- "take s"
+		prev.SetReadDeadline(time.Now().Add(3 * time.Second))
+		var buf [128]byte
+		n, err := prev.Read(buf[:])
+		close(in)
+		if err != nil || string(buf[:n]) != "take\n" {
+			t.Fatal("unexpected legacy message", string(buf[:n]), err)
+		}
+	}
+}
